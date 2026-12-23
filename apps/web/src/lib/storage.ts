@@ -30,7 +30,7 @@ export const studioStore = {
   save(s: SavedStudio) {
     const list = this.all().filter((x) => x.id !== s.id);
     list.unshift(s);
-    safe(() => localStorage.setItem(KEY, JSON.stringify(list.slice(0, 30))), undefined);
+    safe(() => localStorage.setItem(KEY, JSON.stringify(list.slice(0, 200))), undefined);
   },
   remove(id: string) {
     safe(() => localStorage.setItem(KEY, JSON.stringify(this.all().filter((s) => s.id !== id))), undefined);

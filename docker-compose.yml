@@ -22,7 +22,9 @@ services:
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecret_change_me_to_32_chars_min}
     ports: ["8787:8787"]
     volumes: ["appdata:/data"]
-    depends_on: [redis, postgres]
+    depends_on:
+      redis: { condition: service_started }
+      postgres: { condition: service_healthy }
     # headless Chromium (24/7 cloud producer) needs shared memory; cap memory so leaks can't take the host down
     shm_size: "1gb"
     deploy:
@@ -44,6 +46,11 @@ services:
       POSTGRES_PASSWORD: cric
       POSTGRES_DB: cricstudio
     volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cric -d cricstudio"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   livekit:
     image: livekit/livekit-server:v1.8

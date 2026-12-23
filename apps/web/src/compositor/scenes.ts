@@ -772,7 +772,7 @@ const breakScene: SceneFn = (rc) => {
 };
 
 /* Announcement: a typed full-screen message (rain delay, bad light, technical trouble ...) */
-function wrapLines(ctx: CanvasRenderingContext2D, s: string, maxW: number, size: number, maxLines: number) {
+export function wrapLines(ctx: CanvasRenderingContext2D, s: string, maxW: number, size: number, maxLines: number) {
   const out: string[] = [];
   for (const para of s.split(/\n+/)) {
     let line = '';

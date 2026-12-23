@@ -6,6 +6,7 @@ import { BubbleSettings } from './BubbleSettings';
 import { CaptionsSettings } from './CaptionsSettings';
 import type { StudioClient } from '../../lib/studioClient';
 import { Icon } from '../Icon';
+import { SponsorReport } from '../SponsorReport';
 
 const ACCENTS = ['#1a73e8', '#ea4335', '#34a853', '#f9ab00', '#a142f4', '#12b5cb', '#e8710a', '#d01884'];
 
@@ -15,6 +16,7 @@ export function BrandPanel({ client, hostToken }: { client: StudioClient; hostTo
   const [title, setTitle] = useState(b.title);
   const [ticker, setTicker] = useState(b.ticker);
   const [lt, setLt] = useState({ title: '', subtitle: '' });
+  const [report, setReport] = useState(false);
   const [sponsors, setSponsors] = useState((b.sponsors ?? []).join('\n'));
   useEffect(() => {
     setSponsors((b.sponsors ?? []).join('\n'));
@@ -224,6 +226,10 @@ export function BrandPanel({ client, hostToken }: { client: StudioClient; hostTo
             >
               {banner === 'sponsor' ? 'Hide sponsors' : 'Sponsor banner'}
             </Button>
+            <Button startIcon={<Icon name="summarize" />} onClick={() => setReport(true)}>
+              Sponsor report
+            </Button>
+            {report && <SponsorReport client={client} onClose={() => setReport(false)} />}
             <Button
               variant={banner === 'quickScore' ? 'contained' : 'outlined'}
               startIcon={<Icon name="scoreboard" />}

@@ -2,9 +2,10 @@ import { useMemo, useState } from 'react';
 import { Alert, Avatar, Box, Button, ButtonGroup, Chip, List, ListItemButton, ListItemText, Stack, TextField, Typography } from '@mui/material';
 import type { StudioClient } from '../../lib/studioClient';
 import { Icon } from '../Icon';
+import { ScoreCard } from './ScoreCard';
 import { ShowControls } from './ShowControls';
 
-export function MatchPanel({ client }: { client: StudioClient }) {
+export function MatchPanel({ client, hostToken }: { client: StudioClient; hostToken: string }) {
   const [q, setQ] = useState('');
   const st = client.state!;
   const m = client.match;
@@ -60,6 +61,7 @@ export function MatchPanel({ client }: { client: StudioClient }) {
           {st.matchKey ? 'Loading match data…' : 'No match attached. Pick one below to power scores and automation.'}
         </Alert>
       )}
+      <ScoreCard client={client} hostToken={hostToken} />
       <ShowControls client={client} />
       <TextField placeholder="Search live & upcoming matches" value={q} onChange={(e) => setQ(e.target.value)} InputProps={{ startAdornment: <Icon name="search" style={{ marginRight: 8 }} /> }} />
       <List dense disablePadding sx={{ maxHeight: 420, overflow: 'auto', mx: -1 }}>

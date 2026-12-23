@@ -35,7 +35,10 @@ export class TtsService {
     let c = this.clients.get(voice);
     if (!c) {
       c = new MsEdgeTTS();
-      await c.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      // this opens a websocket and has no timeout of its own; a hang would block the voice for good
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('TTS connect timeout')), 8000)));
+      await Promise.race([c.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3), late]).finally(() => clearTimeout(timer));
       this.clients.set(voice, c);
     }
     return c;

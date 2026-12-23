@@ -72,7 +72,7 @@ export class EventDetector {
             ball: b,
             title: 'WICKET!',
             subtitle: b.dismissalText || b.short,
-            player: b.batsman?.name,
+            player: b.outBatter?.name ?? b.batsman?.name,
             value: b.inningsWickets,
           });
           break;

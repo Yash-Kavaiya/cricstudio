@@ -122,8 +122,10 @@ producer (host browser or cloud headless Chrome)
 - **Socket blips**: the browser queues up to ~10 s of program and flushes it in order on reconnect. If the gap is longer, it restarts cleanly with a fresh header.
 - **Host's browser dies while live**: the cloud producer takes over after 8 s (`HOST_FAILOVER_MS`).
 - **Server restart, deploy or reboot**: studios marked live resume automatically.
+- **Redis outage**: running streams continue, and each node polls scores for itself until Redis returns.
+- **Encoder crash loop**: restarts back off from 0.8 s to 10 s.
 - **Watchdog**: restarts the producer on a crash, missing heartbeat, or heap above `WORKER_MAX_HEAP_MB`, and recycles it every `WORKER_RECYCLE_HOURS`.
-- **Memory**: no local recording. Caches (images, TTS, ball history, chat, logs) are all bounded. H.264 passthrough cuts encoder CPU by about 90%.
+- **Memory**: the full show is not recorded; only short highlight clips are saved to disk (see below). Caches (images, TTS, ball history, chat, logs) are all bounded. H.264 passthrough cuts encoder CPU by about 90%.
 
 ### Automation (the director)
 
@@ -145,6 +147,34 @@ The poller compares each new delivery with the last one it saw and emits:
 - **Manual**: nothing is automatic.
 
 A manual cut pins your scene for 30s, and overlays have priorities and a queue. **Fire a moment** buttons let you trigger any event for rehearsals.
+
+### Score your own match
+
+For club, school and street cricket that ESPN does not cover. Click **Score a local match** on the dashboard, or open **Match → Score a local match** in a studio and send the link to the scorer. It opens on any phone.
+
+- Runs, wides, no balls, byes, leg byes, six kinds of wicket, retired hurt, declaration, undo and player names. Up to 50 overs and 11 players a side.
+- The score drives the scorebug, scenes, celebrations and AI commentator like a real match. The Director plays no celebrations while **Starting Soon** or **Announcement** is on screen.
+- The link only allows scoring. The scorer gets no other control of the studio.
+
+### Highlight clips and instant replay (Replay tab)
+
+- **Clips**: wickets, sixes and milestones are saved while you are live, each with a 9:16 version for Shorts and Reels. You can also save the last 30 seconds by hand.
+  - Stored in `DATA_DIR/clips` on the server that runs the stream. The newest 30 per studio are kept, for `CLIP_KEEP_DAYS` (default 30). Anyone with a clip's link can watch it.
+  - Not available when LiveKit runs the broadcast.
+- **Instant replay**: keeps the last seconds of one camera or shared screen and plays them full screen at 1x, 0.5x or 0.25x. The replayed picture has no sound of its own; your microphones stay on.
+
+### Viewers (Viewers tab)
+
+- Read YouTube and Twitch live chat in the studio and put a comment on the stream.
+- **Fan poll**: viewers vote by typing the number or the answer in chat. One vote per person, shown live in the Fan Poll scene.
+- Twitch needs only the channel name. YouTube needs an API key for *YouTube Data API v3*; chat is read every 10 s or slower, because Google's free daily quota covers about 5.5 hours at that rate.
+
+### Accounts, teams, alerts and sponsor reports
+
+- **Accounts** are optional. Signed-in users keep their studios in the account, so clearing the browser or changing laptops no longer loses them. No email is sent: a **recovery code**, shown once, resets a forgotten password.
+- **Teams**: the owner creates an invite in **Invite → Team**. Removing someone replaces every link of that studio, so they cannot come back with an old one.
+- **Phone alerts** (Stream tab): a Telegram or WhatsApp message when a platform drops and when it is back. WhatsApp delivers these only within 24 hours of your last message to the business number, so message it before each show. Not available when LiveKit runs the broadcast.
+- **Sponsor report** (Brand tab): seconds on screen and number of times shown, per sponsor and day, counted only while live. Downloads as CSV.
 
 ### Audio — 100% royalty-free (plus the AI commentator voice)
 
@@ -207,19 +237,22 @@ There is one poller per match no matter how many studios watch it.
 
 ### Scaling
 
-- **Stateless API nodes behind a load balancer.**
+- **Several app nodes behind a load balancer.**
   - Set `REDIS_URL` to enable:
     - the Socket.IO Redis adapter;
     - Redis pub/sub for match updates;
     - a Redis lock so only one node polls ESPN per match.
-  - Route a studio's sockets to the same node (sticky by `/studio/:id`, or by cookie), since live studio state is in memory.
-- **Rust server.** [rust/](rust/README.md) runs the same app as one native binary, with failover between servers.
+  - Live studio state is in memory, so everyone in a studio must reach the same node. The web app sends `?studio=<id>` on its WebSocket, and `deploy/nginx.conf` hashes on it. Cookie or IP stickiness is not enough: it would split a host and guests across nodes.
+  - Set `TRUST_PROXY` to the proxy's IP/CIDR, or all visitors share one rate limit.
+  - Point health checks at `/api/ready`: it returns 503 when the database is unreachable or the node is shutting down. `/api/health` only says the process is up.
+- **Rust server.** [rust/](rust/README.md) runs the studio as one native binary, with failover between servers. It does not have local match scoring, clips, viewer chat, accounts and teams, phone alerts or sponsor reports yet; use the Node server for those.
 - **Postgres** (`DATABASE_URL`) for studios and encrypted stream keys. SQLite is the zero-config default.
 - **Encoders.** Each live studio is one FFmpeg process (~1 vCPU at 1080p30 `veryfast`). Scale nodes by concurrent live shows, or move compositing and encoding to LiveKit egress workers, which scale independently.
 - **TURN.** Set `TURN_URL` etc. for guests on strict NATs.
 
 ```bash
 docker compose up -d                                   # app + redis + postgres
+docker compose -f docker-compose.yml -f deploy/docker-compose.scale.yml up -d --scale app=3   # 3 app nodes + nginx
 MEDIA_MODE=livekit docker compose --profile livekit up -d   # + LiveKit SFU + egress
 ```
 

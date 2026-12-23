@@ -1,4 +1,5 @@
 import { createWriteStream, existsSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -7,7 +8,7 @@ import { CLOUD_STT, type CloudStt } from './stt/providers';
 import { config } from './config';
 import { DEMO_KEY } from './espn/demo';
 import type { MatchHub } from './espn/hub';
-import { decrypt, encrypt, hashToken, maskKey, newId, newToken, tokenMatches } from './store/crypto';
+import { decrypt, encrypt, hashToken, maskKey, newId, newToken, scorerToken, tokenMatches } from './store/crypto';
 import type { DestinationRecord, Repo } from './store/repo';
 import type { TtsService } from './commentary/tts';
 import type { StudioManager } from './studio/manager';
@@ -25,7 +26,22 @@ const toPublic = (d: DestinationRecord): DestinationPublic => {
   return { id: d.id, platform: d.platform, name: d.name, url: d.url, keyMasked, enabled: d.enabled };
 };
 
-export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, studios: StudioManager, tts: TtsService) {
+/** Fixed one-minute window per client IP (bounded memory). */
+export function perMinute(max: number, now: () => number = Date.now) {
+  let hits = new Map<string, number>();
+  let windowStart = now();
+  return (ip: string) => {
+    if (now() - windowStart >= 60_000) {
+      hits = new Map();
+      windowStart = now();
+    }
+    const n = (hits.get(ip) ?? 0) + 1;
+    hits.set(ip, n);
+    return n <= max;
+  };
+}
+
+export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, studios: StudioManager, tts: TtsService, isDraining: () => boolean = () => false) {
   const hostGuard = async (req: FastifyRequest<{ Params: { id: string } }>) => {
     const studio = await repo.getStudio(req.params.id);
     const token = (req.headers['x-host-token'] as string | undefined) ?? '';
@@ -45,20 +61,25 @@ export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, st
     uptime: process.uptime(),
   }));
 
+  /** for load balancers: should this instance get new visitors? (/api/health only says the process is up) */
+  app.get('/api/ready', async (_req, reply) => {
+    if (isDraining()) return reply.code(503).send({ ready: false, reason: 'shutting down' });
+    try {
+      await repo.ping();
+      return { ready: true };
+    } catch {
+      return reply.code(503).send({ ready: false, reason: 'database unavailable' });
+    }
+  });
+
   /* ---------------- AI commentator voice (free neural TTS) ---------------- */
 
-  const ttsHits = new Map<string, { n: number; t: number }>();
+  const ttsAllowed = perMinute(60);
   app.get<{ Querystring: { text?: string; voice?: string; rate?: string } }>('/api/tts', async (req, reply) => {
     const text = (req.query.text ?? '').trim();
     if (!text) return reply.code(400).send({ error: 'text required' });
     // ~60 lines/minute per client is plenty for a commentator
-    const ip = req.ip;
-    const now = Date.now();
-    const h = ttsHits.get(ip) ?? { n: 0, t: now };
-    if (now - h.t > 60_000) Object.assign(h, { n: 0, t: now });
-    if (++h.n > 60) return reply.code(429).send({ error: 'slow down' });
-    ttsHits.set(ip, h);
-    if (ttsHits.size > 5000) ttsHits.clear();
+    if (!ttsAllowed(req.ip)) return reply.code(429).send({ error: 'slow down' });
     const rate = /^[+-]\d{1,2}%$/.test(req.query.rate ?? '') ? req.query.rate! : '+4%';
     try {
       const buf = await tts.synth(text, req.query.voice, rate);
@@ -83,24 +104,27 @@ export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, st
 
   /* ---------------- studios ---------------- */
 
-  app.post<{ Body: { name?: string; matchKey?: string | null } }>('/api/studios', async (req) => {
+  const createAllowed = perMinute(30);
+  app.post<{ Body: { name?: string; matchKey?: string | null } }>('/api/studios', async (req, reply) => {
+    if (!createAllowed(req.ip)) return reply.code(429).send({ error: 'Too many new studios. Wait a minute and try again.' });
     const name = (req.body?.name ?? '').trim().slice(0, 80) || 'Cricket Live Show';
     const hostToken = newToken();
     const guestToken = newToken();
     const programToken = newToken();
     const id = newId();
+    const hostTokenHash = hashToken(hostToken);
     await repo.createStudio({
       id,
       name,
       matchKey: req.body?.matchKey ?? null,
-      hostTokenHash: hashToken(hostToken),
+      hostTokenHash,
       guestTokenHash: hashToken(guestToken),
       programTokenHash: hashToken(programToken),
       guestTokenEnc: encrypt(guestToken),
       settings: '{}',
       createdAt: Date.now(),
     });
-    const res: StudioCreateResponse = { id, name, hostToken, guestToken: `${id}.${guestToken}`, programToken };
+    const res: StudioCreateResponse = { id, name, hostToken, guestToken: `${id}.${guestToken}`, programToken, scorerToken: `${id}.${scorerToken(id, hostTokenHash)}` };
     return res;
   });
 
@@ -112,7 +136,7 @@ export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, st
 
   app.get<{ Params: { id: string } }>('/api/studios/:id/invite', async (req) => {
     const s = await hostGuard(req);
-    return { guestToken: `${s.id}.${decrypt(s.guestTokenEnc)}` };
+    return { guestToken: `${s.id}.${decrypt(s.guestTokenEnc)}`, scorerToken: `${s.id}.${scorerToken(s.id, s.hostTokenHash)}` };
   });
 
   /* ---------------- destinations ---------------- */
@@ -198,9 +222,27 @@ export function registerHttp(app: FastifyInstance, hub: MatchHub, repo: Repo, st
     const ext = extname(file.filename).toLowerCase();
     if (!AUDIO_EXT.has(ext)) return reply.code(400).send({ error: 'Audio files only (mp3, wav, ogg, m4a, aac, flac)' });
     const name = `${req.params.id}-${newId()}${ext}`;
-    await pipeline(file.file, createWriteStream(resolve(config.dataDir, 'uploads', name)));
+    const path = resolve(config.dataDir, 'uploads', name);
+    try {
+      await pipeline(file.file, createWriteStream(path));
+    } catch (e) {
+      await unlink(path).catch(() => undefined); // upload aborted: don't leave the partial file behind
+      throw e;
+    }
+    if (file.file.truncated) await unlink(path).catch(() => undefined);
     if (file.file.truncated) return reply.code(413).send({ error: 'File too large (max 40 MB)' });
     return { url: `/uploads/${name}`, title: file.filename.replace(/\.[^.]+$/, '') };
+  });
+
+  /* ---------------- highlight clips (anyone with the file's link can watch it) ---------------- */
+
+  app.get<{ Params: { studio: string; file: string }; Querystring: { download?: string } }>('/clips/:studio/:file', async (req, reply) => {
+    const { studio, file } = req.params;
+    if (!/^\w+$/.test(studio) || !/^[\w-]+\.mp4$/.test(file)) return reply.code(404).send({ error: 'Not found' });
+    const dir = resolve(config.dataDir, 'clips', studio);
+    if (!existsSync(resolve(dir, file))) return reply.code(404).send({ error: 'This clip was deleted' });
+    if (req.query.download) reply.header('content-disposition', `attachment; filename="highlight-${file.slice(0, 6)}${file.endsWith('-v.mp4') ? '-vertical' : ''}.mp4"`);
+    return reply.sendFile(file, dir);
   });
 
   app.get<{ Params: { file: string } }>('/uploads/:file', async (req, reply) => {

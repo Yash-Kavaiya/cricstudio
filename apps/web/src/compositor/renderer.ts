@@ -6,7 +6,8 @@ import { Stage3D } from './stage3d';
 import { brandBug, captions, eventOverlay, scorebug, ticker } from './overlays';
 import { INSET_SCALE, NO_SCOREBUG_SCENES, NO_TICKER_SCENES, SCENE_DRAW, SCOREBUG_SCENES } from './scenes';
 import { bubblesVisible, camBubbles } from './camBubbles';
-import { bannerActive, quickScoreBanner, sponsorBanner } from './banners';
+import { bannerActive, commentBanner, quickScoreBanner, sponsorBanner } from './banners';
+import { ReplayBuffer, replayVideo } from './replay';
 import { applyTheme, withChrome } from './theme';
 import { TRANSITION_MS, drawTransition } from './transitions';
 
@@ -136,6 +137,8 @@ export class ProgramRenderer {
   dispose() {
     this.stop?.();
     this.stop = null;
+    this.replay?.dispose();
+    this.replay = null;
     this.fx3d?.dispose();
     this.fx3d = null;
     this.stage?.dispose();
@@ -264,6 +267,30 @@ export class ProgramRenderer {
     ctx.restore();
   }
 
+  /** Only pages that make the program keep a replay (host and program); a guest's preview just goes on. */
+  recordReplay = false;
+  private replay: ReplayBuffer | null = null;
+  private replaySeq = 0;
+
+  private drawReplay(ctx: CanvasRenderingContext2D, s: StudioState, now: number) {
+    if (!this.recordReplay || !s.replay?.armed) {
+      this.replay?.dispose();
+      this.replay = null;
+      return;
+    }
+    if (!this.replay) {
+      if (!ReplayBuffer.supported()) return;
+      this.replay = new ReplayBuffer();
+    }
+    const p = s.replay.playing;
+    if (p && p.seq !== this.replaySeq) {
+      this.replaySeq = p.seq;
+      this.replay.start(p.seq, p.seconds, p.speed, now);
+    } else if (!p) this.replay.stop();
+    this.replay.capture(replayVideo(s, this.videos), now);
+    if (p) this.replay.draw(ctx, now, s.brand.accent || '#1a73e8');
+  }
+
   frame() {
     const ctx = this.ctx;
     const s = this.state;
@@ -295,6 +322,7 @@ export class ProgramRenderer {
         this.prevScene = null;
         this.drawScene(ctx, this.scene, age);
       }
+      this.drawReplay(ctx, s, now);
       const rc = this.rc(ctx, this.scene, age);
       const scene = this.scene;
       withChrome(() => {
@@ -313,8 +341,11 @@ export class ProgramRenderer {
         eventOverlay(rc);
       });
       // banners follow the design theme (light cards on light themes)
-      sponsorBanner(rc);
-      quickScoreBanner(rc);
+      if (s.featured) commentBanner(rc);
+      else {
+        sponsorBanner(rc);
+        quickScoreBanner(rc);
+      }
     } catch (e) {
       // never let a bad data shape kill the stream
       console.error('[renderer]', e);

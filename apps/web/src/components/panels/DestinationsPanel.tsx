@@ -21,6 +21,7 @@ import { PLATFORM_PRESETS, type DestinationPublic, type Platform } from '@cricst
 import { api } from '../../lib/api';
 import type { StudioClient } from '../../lib/studioClient';
 import { Icon } from '../Icon';
+import { AlertsBox } from './AlertsBox';
 
 export const PLATFORM_ICON: Record<Platform, string> = {
   youtube: 'smart_display',
@@ -138,6 +139,7 @@ export function DestinationsPanel({ client, hostToken, dests }: { client: Studio
       <Button variant="outlined" startIcon={<Icon name="add_link" />} onClick={() => setOpen(true)}>
         Add destination
       </Button>
+      <AlertsBox client={client} />
       {live.state !== 'idle' && (
         <Box sx={{ p: 1.5, borderRadius: 1.5, bgcolor: 'action.hover' }}>
           <Typography variant="subtitle2">Encoder health</Typography>

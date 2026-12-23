@@ -36,6 +36,10 @@ export class InMemoryBus implements Bus {
     };
   }
 
+  has(channel: string) {
+    return this.handlers.has(channel);
+  }
+
   async tryLock() {
     return true;
   }
@@ -47,10 +51,26 @@ export class InMemoryBus implements Bus {
   }
 }
 
+const TRY_LOCK = `
+local owner = redis.call('get', KEYS[1])
+if owner and owner ~= ARGV[1] then return 0 end
+redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1`;
+
 export async function createRedisBus(url: string): Promise<Bus> {
   const { default: Redis } = await import('ioredis');
-  const pub = new Redis(url);
-  const sub = new Redis(url);
+  // Fail fast: with ioredis' defaults a command waits ~20 reconnects while Redis is down, which froze
+  // score polling and the live lease. Callers handle the rejection and carry on locally.
+  const pub = new Redis(url, { maxRetriesPerRequest: 1, commandTimeout: 3000 });
+  const sub = new Redis(url, { maxRetriesPerRequest: null }); // subscriptions wait for Redis to return
+  let lastWarn = 0;
+  const warn = (e: Error) => {
+    if (Date.now() - lastWarn < 30_000) return;
+    lastWarn = Date.now();
+    console.warn('[redis]', e.message);
+  };
+  pub.on('error', warn);
+  sub.on('error', warn);
   const nodeId = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   const local = new InMemoryBus();
   const subscribed = new Set<string>();
@@ -70,19 +90,20 @@ export async function createRedisBus(url: string): Promise<Bus> {
     subscribe(channel, handler) {
       if (!subscribed.has(channel)) {
         subscribed.add(channel);
-        void sub.subscribe(channel);
+        sub.subscribe(channel).catch(warn);
       }
-      return local.subscribe(channel, handler);
+      const off = local.subscribe(channel, handler);
+      return () => {
+        off();
+        // last local listener gone: stop receiving this channel (matches come and go for weeks on a 24/7 node)
+        if (local.has(channel) || !subscribed.delete(channel)) return;
+        sub.unsubscribe(channel).catch(warn);
+      };
     },
     async tryLock(key, ttlMs) {
-      const got = await pub.set(key, nodeId, 'PX', ttlMs, 'NX');
-      if (got === 'OK') return true;
-      const owner = await pub.get(key);
-      if (owner === nodeId) {
-        await pub.pexpire(key, ttlMs);
-        return true;
-      }
-      return false;
+      // one atomic step: with GET then PEXPIRE the lock could expire and change hands in between,
+      // and two nodes would both believe they own the same live stream
+      return (await pub.eval(TRY_LOCK, 1, key, nodeId, ttlMs)) === 1;
     },
     async release(key) {
       // compare-and-delete so we never drop a lock another node has since taken

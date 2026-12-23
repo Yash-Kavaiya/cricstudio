@@ -1,5 +1,5 @@
 import { io, type Socket } from 'socket.io-client';
-import { applyBubblePatch, canEditBubble, type BubblePatch } from '@cricstudio/shared';
+import { applyBubblePatch, canEditBubble, type AudienceMessage, type BubblePatch, type Clip } from '@cricstudio/shared';
 import type {
   CaptionLine,
   ChatMessage,
@@ -68,6 +68,13 @@ function hiddenVideo(stream: MediaStream, muted = true): HTMLVideoElement {
   return v;
 }
 
+type HostCall =
+  | 'audience:save' | 'audience:feature' | 'poll:set'
+  | 'clips:take' | 'clips:delete'
+  | 'replay:arm' | 'replay:play' | 'replay:stop'
+  | 'alerts:get' | 'alerts:save' | 'alerts:test'
+  | 'sponsors:report';
+
 /**
  * Everything a studio participant needs, framework-agnostic.
  * React components subscribe via `subscribe()` and read fields directly.
@@ -82,6 +89,9 @@ export class StudioClient {
   events: CricketEvent[] = [];
   suggestions: Suggestion[] = [];
   streamLog: string[] = [];
+  /** live chat from YouTube and Twitch (host only) */
+  audienceChat: AudienceMessage[] = [];
+  clips: Clip[] = [];
   caption: CaptionLine | null = null;
   error: string | null = null;
   connected = false;
@@ -145,9 +155,9 @@ export class StudioClient {
 
   constructor(readonly opts: ClientOptions) {
     const base = opts.apiBase ?? API_BASE;
-    // the studio id lets a multi-server deployment route this socket to the server running the studio
-    const socketOpts = { transports: ['websocket'], autoConnect: false, query: { studio: opts.studioId } };
-    this.socket = base ? io(base, socketOpts) : io(socketOpts);
+    // `studio` lets a load balancer send everyone in a studio to the same server (see deploy/nginx.conf)
+    const sockOpts = { transports: ['websocket'], autoConnect: false, query: { studio: opts.studioId } };
+    this.socket = base ? io(base, sockOpts) : io(sockOpts);
     const isProgram = opts.role === 'program';
     this.audio = new AudioEngine({
       program: opts.role !== 'guest',
@@ -162,6 +172,7 @@ export class StudioClient {
       if (!first && this.state?.brand.sfx) this.audio.sfx('whoosh', (this.state.brand.sfxVolume ?? 0.8) * 0.6);
       first = false;
     };
+    this.renderer.recordReplay = opts.role !== 'guest';
     this.bindSocket();
     if (import.meta.env.DEV) (window as any).__studio = this;
   }
@@ -434,6 +445,15 @@ export class StudioClient {
     s.on('stream:restart', () => this.recorder?.restart());
     s.on('stream:log', (line: string) => {
       this.streamLog = [...this.streamLog, line].slice(-30);
+      this.notify();
+    });
+    s.on('audience:msgs', (msgs: AudienceMessage[]) => {
+      const known = new Set(this.audienceChat.map((m) => m.id));
+      this.audienceChat = [...this.audienceChat, ...msgs.filter((m) => !known.has(m.id))].slice(-150);
+      this.notify();
+    });
+    s.on('clips:list', (list: Clip[]) => {
+      this.clips = list;
       this.notify();
     });
     s.on('participant:muteRequest', () => this.setMuted(true));
@@ -818,6 +838,10 @@ export class StudioClient {
     });
   }
 
+  /** host request to the server; rejects with a readable message */
+  call(ev: HostCall, payload: unknown = {}) {
+    return this.emit(ev, payload);
+  }
   setScene(scene: SceneId) {
     return this.emit('studio:scene', { scene });
   }

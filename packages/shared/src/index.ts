@@ -2,6 +2,8 @@
 
 export * from './scenes';
 export * from './bubbles';
+export * from './features';
+import type { AudienceMessage, AudienceStatus, PollState, ReplayState } from './features';
 import type { CamBubbleCorner, CamBubbleShape, CamBubbleSlot } from './bubbles';
 import type { BackgroundId, FontPairId, SceneId, TransitionId } from './scenes';
 
@@ -83,6 +85,8 @@ export interface Ball {
   bowler?: BallBowler;
   dismissalText?: string;
   dismissalType?: string;
+  /** who got out, when it wasn't the batter on strike (run out at the other end) */
+  outBatter?: { id: string; name: string };
   ts: number;
 }
 
@@ -479,7 +483,17 @@ export interface AutomationRules {
 export interface StudioState {
   id: string;
   name: string;
-  matchKey: string | null; // `${leagueId}:${eventId}` or 'demo:replay'
+  matchKey: string | null; // `${leagueId}:${eventId}`, 'demo:replay' or `manual:${studioId}`
+  /** title of the match scored by hand in this studio, if there is one */
+  manualMatch?: string | null;
+  /** viewer votes on the fan poll */
+  poll?: PollState;
+  /** viewer comment shown on screen */
+  featured?: AudienceMessage | null;
+  replay?: ReplayState;
+  audience?: AudienceStatus;
+  /** save clips of wickets, sixes and milestones while live */
+  autoClips?: boolean;
   participants: Participant[];
   scene: SceneId;
   /** scene to return to after a temporary automated scene */
@@ -621,6 +635,8 @@ export interface StudioCreateResponse {
   hostToken: string;
   guestToken: string;
   programToken: string;
+  /** link part for the phone scoring pad */
+  scorerToken: string;
 }
 
 export const PLATFORM_PRESETS: Record<Platform, { label: string; url: string; color: string; help: string }> = {

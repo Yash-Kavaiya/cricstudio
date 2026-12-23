@@ -166,6 +166,12 @@ export class AutomationEngine {
     this.tick();
   }
 
+  /** the scorer took a ball back: don't celebrate it */
+  dropOverlays() {
+    this.queue = [];
+    this.host.state().overlay = null;
+  }
+
   private enqueue(plan: OverlayPlan, ev: CricketEvent, cut: boolean) {
     // keep highest priority first, cap backlog so we stay "live"
     this.queue.push({ plan, ev, cut });
