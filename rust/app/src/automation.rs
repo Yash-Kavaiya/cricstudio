@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use cricstudio_engine::facts::countdown_target;
 use cricstudio_engine::js::{now_ms, to_number};
 use cricstudio_engine::{CricketEvent, MatchDetail};
-use rand::seq::SliceRandom;
-use rand::Rng;
-use serde_json::{json, Value};
+use rand::RngExt;
+use rand::seq::{IndexedRandom, SliceRandom};
+use serde_json::{Value, json};
 
-use crate::catalog::{scene, SCENES, TRANSITIONS};
+use crate::catalog::{SCENES, TRANSITIONS, scene};
 use crate::state::{ActiveOverlay, StudioState};
 
 const PROTECTED: [&str; 4] = ["startingSoon", "screenShare", "result", "message"];
@@ -24,7 +24,7 @@ pub fn pick_transition(st: &StudioState, avoid: Option<&str>) -> String {
         return chosen.to_string();
     }
     let pool: Vec<&str> = TRANSITIONS.iter().copied().filter(|t| Some(*t) != avoid).collect();
-    pool.choose(&mut rand::thread_rng()).copied().unwrap_or("fadeZoom").to_string()
+    pool.choose(&mut rand::rng()).copied().unwrap_or("fadeZoom").to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -125,7 +125,7 @@ fn plan(st: &StudioState, ev: &CricketEvent) -> Option<Plan> {
 
 fn shuffled(src: &[String]) -> Vec<String> {
     let mut v = src.to_vec();
-    v.shuffle(&mut rand::thread_rng());
+    v.shuffle(&mut rand::rng());
     v
 }
 
@@ -181,7 +181,7 @@ impl AutomationEngine {
                 continue;
             }
             if mode == "assist" {
-                let tag: u32 = rand::thread_rng().gen_range(0..1_679_616);
+                let tag: u32 = rand::rng().random_range(0..1_679_616);
                 let reason = match ev.subtitle.as_deref().filter(|s| !s.is_empty()) {
                     Some(sub) => format!("{} — {sub}", ev.title),
                     None => ev.title.clone(),
@@ -241,7 +241,7 @@ impl AutomationEngine {
         let bag = self.variant_bags.entry(id.to_string()).or_default();
         if bag.is_empty() {
             *bag = (0..CELEBRATION_VARIANTS).collect();
-            bag.shuffle(&mut rand::thread_rng());
+            bag.shuffle(&mut rand::rng());
             if bag.len() > 1 && Some(&bag[0]) == self.last_variant.get(id) {
                 bag.rotate_left(1);
             }
@@ -393,10 +393,12 @@ impl AutomationEngine {
             if cut {
                 if let Some(base) = plan.base.filter(|_| !(st.scene == "screenShare" && pinned)) {
                     self.cut(st, base, None, true);
-                } else if let Some((to, ms)) = plan.then {
-                    if !pinned && !PROTECTED.contains(&st.scene.as_str()) && st.scene != "break" {
-                        self.cut(st, to, Some(plan.ms + ms), false);
-                    }
+                } else if let Some((to, ms)) = plan.then
+                    && !pinned
+                    && !PROTECTED.contains(&st.scene.as_str())
+                    && st.scene != "break"
+                {
+                    self.cut(st, to, Some(plan.ms + ms), false);
                 }
             }
         }

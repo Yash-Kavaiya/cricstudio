@@ -5,19 +5,19 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use cricstudio_engine::js::{self, now_ms};
 use cricstudio_engine::media::{speakable, target_code};
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::catalog;
 
@@ -147,10 +147,10 @@ impl TtsService {
     fn hit(&self, key: &str) -> Option<Bytes> {
         let mut c = self.cache.lock().ok()?;
         let v = c.map.get(key).cloned()?;
-        if let Some(i) = c.order.iter().position(|k| k == key) {
-            if let Some(k) = c.order.remove(i) {
-                c.order.push_back(k);
-            }
+        if let Some(i) = c.order.iter().position(|k| k == key)
+            && let Some(k) = c.order.remove(i)
+        {
+            c.order.push_back(k);
         }
         Some(v)
     }
@@ -339,14 +339,14 @@ pub async fn gemini_commentary(http: &reqwest::Client, o: GeminiLine<'_>) -> any
         urlencoding::encode(model)
     );
     let send = |fast: bool| {
-        let mut gen = json!({ "temperature": 0.9, "maxOutputTokens": 400 });
+        let mut cfg_gen = json!({ "temperature": 0.9, "maxOutputTokens": 400 });
         if fast {
-            gen["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+            cfg_gen["thinkingConfig"] = json!({ "thinkingBudget": 0 });
         }
         http.post(&url)
             .header("x-goog-api-key", o.key)
             .timeout(Duration::from_secs(6))
-            .json(&json!({ "contents": [{ "role": "user", "parts": [{ "text": prompt }] }], "generationConfig": gen }))
+            .json(&json!({ "contents": [{ "role": "user", "parts": [{ "text": prompt }] }], "generationConfig": cfg_gen }))
             .send()
     };
     let res = send(true).await?;
@@ -506,7 +506,10 @@ pub async fn transcribe_with(http: &reqwest::Client, provider: &str, r: SttReque
             } else {
                 format!("Names and terms that may appear: {}. ", r.hints[..r.hints.len().min(60)].join(", "))
             };
-            let prompt = format!("Transcribe this live cricket commentary audio verbatim in language {}. {names}Return ONLY the spoken words as plain text, no quotes, labels or notes. If there is no clear speech, return an empty string.", r.language);
+            let prompt = format!(
+                "Transcribe this live cricket commentary audio verbatim in language {}. {names}Return ONLY the spoken words as plain text, no quotes, labels or notes. If there is no clear speech, return an empty string.",
+                r.language
+            );
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
                 urlencoding::encode(model)

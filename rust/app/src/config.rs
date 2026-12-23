@@ -4,7 +4,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -16,7 +16,13 @@ pub struct Config {
     pub stream_key_secret: String,
     pub redis_url: String,
     pub database_url: String,
+    pub pg_pool_max: usize,
+    /// How other servers reach this one (`http://host:port`); detected when empty.
+    pub node_url: String,
     pub media_mode: String,
+    pub livekit_url: String,
+    pub livekit_api_key: String,
+    pub livekit_api_secret: String,
     pub turn_url: String,
     pub turn_username: String,
     pub turn_credential: String,
@@ -77,7 +83,7 @@ impl Config {
         }
         let web_port = int("WEB_PORT", 5180.0);
         let mut secret = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut secret);
+        rand::rng().fill_bytes(&mut secret);
         let data_dir = root.join(or("DATA_DIR", "data"));
         let web_dist = var("WEB_DIST").map_or_else(|| root.join("apps").join("web").join("dist"), PathBuf::from);
         std::fs::create_dir_all(data_dir.join("uploads"))?;
@@ -90,6 +96,11 @@ impl Config {
             stream_key_secret: or("STREAM_KEY_SECRET", ""),
             redis_url: var("REDIS_URL").filter(|v| !v.is_empty()).or_else(|| var("KV_URL")).unwrap_or_default(),
             database_url: or("DATABASE_URL", ""),
+            pg_pool_max: (int("PG_POOL_MAX", 10.0) as usize).max(1),
+            node_url: or("NODE_URL", "").trim_end_matches('/').to_string(),
+            livekit_url: or("LIVEKIT_URL", ""),
+            livekit_api_key: or("LIVEKIT_API_KEY", ""),
+            livekit_api_secret: or("LIVEKIT_API_SECRET", ""),
             media_mode: if var("MEDIA_MODE").as_deref() == Some("livekit") { "livekit" } else { "mesh" }.to_string(),
             turn_url: or("TURN_URL", ""),
             turn_username: or("TURN_USERNAME", ""),

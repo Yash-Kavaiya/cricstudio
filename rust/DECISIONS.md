@@ -5,7 +5,7 @@ These were made without an interview because the goal asked for no pauses. Each 
 ## ADR-001: Port the server, keep the browser app
 Status: accepted (2026-11-24)
 Context: rust-anything's analysis marks the React UI as code to keep. Cameras, WebRTC, MediaRecorder, canvas and WebGL are browser APIs.
-Decision: Everything in `apps/server`, `packages/cricket-engine` and the server's use of `packages/shared` is Rust. `apps/web` stays TypeScript, unchanged, and the Rust binary serves its build.
+Decision: Everything in `apps/server`, `packages/cricket-engine` and the server's use of `packages/shared` is Rust. `apps/web` stays TypeScript, unchanged apart from ADR-007, and the Rust binary serves its build.
 Consequences: Node is needed to build the UI, but not to run the server.
 
 ## ADR-002: Stack
@@ -24,7 +24,7 @@ Decision: Keep the environment variables, routes, status codes, socket events, S
 Consequences: An existing `data/` directory should open as-is. Decryption of Node-written ciphertext is covered by a test.
 
 ## ADR-005: Single-instance deployments only
-Status: accepted (2026-11-24)
+Status: superseded by ADR-007 (2026-12-22)
 Context: Redis, Postgres and LiveKit are optional and could not be exercised here.
 Decision: Not ported. The server exits with a clear message if `REDIS_URL`, `KV_URL`, `DATABASE_URL` or `MEDIA_MODE=livekit` is set, rather than ignoring them.
 Consequences: Multi-instance and LiveKit deployments stay on the Node server.
@@ -33,6 +33,18 @@ Consequences: Multi-instance and LiveKit deployments stay on the Node server.
 Status: accepted (2026-11-24)
 Decision: Replace Puppeteer with a supervised `chrome --headless=new <url>`. The watchdog uses the page's socket heartbeats.
 Consequences: The producer page's console errors no longer reach the stream log.
+
+## ADR-007: One server owns each studio
+Status: accepted (2026-12-22)
+Context: The Node server keeps a separate copy of a studio on every instance, so a host and a guest on different instances do not see the same room.
+Decision: A Redis lease names the server that runs a studio. Other servers forward its sockets and studio requests there. Redis, Postgres and LiveKit are supported with the same settings, tables and keys as Node. The Socket.IO Redis adapter is not needed.
+The browser client changed in two small ways: it sends the studio id when connecting, so servers can route it, and it reconnects when its studio moves.
+If Redis is down, servers keep serving rather than stop shows. The cost is that a studio opened on two servers during the outage is split until Redis returns.
+Consequences: Do not run Node and Rust servers against the same Redis: Node ignores ownership.
+
+## ADR-008: Toolchain
+Status: accepted (2026-12-22)
+Decision: Rust 1.100.1, pinned in `rust-toolchain.toml`, with the 2024 edition. TLS uses rustls with ring, which builds without CMake or NASM.
 
 ## Known differences
 - Events without a payload arrive with `null` instead of no argument. The browser's handlers ignore it.
@@ -48,4 +60,7 @@ npx tsx rust/golden/record.ts            # re-record the original engine (set DA
 cargo test --manifest-path rust/Cargo.toml --workspace
 cargo build --release --manifest-path rust/Cargo.toml
 bash rust/golden/run-e2e.sh release      # same session against Node and Rust, then compare
+node rust/golden/cluster.mjs rust/target/release/cricstudio "$TEST_DATABASE_URL"   # two servers, failover
+# storage tests against real servers (they write test rows):
+TEST_DATABASE_URL=postgres://... TEST_REDIS_URL=redis://... cargo test --manifest-path rust/Cargo.toml -- --ignored
 ```

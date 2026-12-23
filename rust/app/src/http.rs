@@ -6,26 +6,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
-use axum::Router;
-use cricstudio_engine::js::{self, now_ms};
 use cricstudio_engine::DEMO_KEY;
+use cricstudio_engine::js::{self, now_ms};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
+use tower_http::CompressionLevel;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::catalog::PLATFORMS;
 use crate::crypto::{hash_token, mask_key, new_id, new_token, token_matches};
 use crate::room::{Services, Studios};
-use crate::speech::{slice_units, CLOUD_STT};
+use crate::speech::{CLOUD_STT, slice_units};
 use crate::store::{DestinationPatch, DestinationRecord, StudioRecord};
 
 const AUDIO_EXT: [&str; 7] = [".mp3", ".wav", ".ogg", ".m4a", ".aac", ".webm", ".flac"];
@@ -74,9 +76,8 @@ fn unauthorized() -> Response {
     )
 }
 
-#[expect(clippy::result_large_err, reason = "the error is the finished HTTP response")]
-fn host_guard(app: &App, id: &str, headers: &HeaderMap) -> Result<StudioRecord, Response> {
-    let studio = app.svc.repo.get_studio(id).map_err(|e| internal(&e))?;
+async fn host_guard(app: &App, id: &str, headers: &HeaderMap) -> Result<StudioRecord, Response> {
+    let studio = app.svc.repo.get_studio(id).await.map_err(|e| internal(&e))?;
     let token = headers.get("x-host-token").and_then(|v| v.to_str().ok()).unwrap_or("");
     match studio {
         Some(s) if token_matches(token, &s.host_token_hash) => Ok(s),
@@ -84,7 +85,6 @@ fn host_guard(app: &App, id: &str, headers: &HeaderMap) -> Result<StudioRecord, 
     }
 }
 
-#[expect(clippy::result_large_err, reason = "the error is the finished HTTP response")]
 fn json_body(body: &Bytes) -> Result<Value, Response> {
     if body.is_empty() {
         return Ok(Value::Null);
@@ -110,6 +110,19 @@ async fn health(State(app): State<App>) -> Response {
         "studios": app.studios.stats(),
         "uptime": app.started.elapsed().as_secs_f64(),
     }))
+}
+
+/// For load balancers: can this server take traffic right now? (`/api/health` only says it is alive.)
+/// Redis being down is reported but does not fail the check: the server keeps working without it.
+async fn ready(State(app): State<App>) -> Response {
+    let limit = std::time::Duration::from_secs(3);
+    let (db, redis) = tokio::join!(async { tokio::time::timeout(limit, app.svc.repo.healthy()).await.unwrap_or(false) }, async {
+        tokio::time::timeout(limit, app.svc.bus.healthy()).await.unwrap_or(false)
+    },);
+    let draining = app.svc.cluster.draining();
+    let up = db && !draining;
+    let status = if up { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    send(status, &json!({ "ok": up, "db": db, "redis": redis, "draining": draining }))
 }
 
 async fn tts(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -179,14 +192,14 @@ async fn create_studio(State(app): State<App>, body: Bytes) -> Response {
         settings: "{}".into(),
         created_at: now_ms() as i64,
     };
-    if let Err(e) = app.svc.repo.create_studio(&rec) {
+    if let Err(e) = app.svc.repo.create_studio(&rec).await {
         return internal(&e);
     }
     ok(&json!({ "id": id, "name": name, "hostToken": host, "guestToken": format!("{id}.{guest}"), "programToken": program }))
 }
 
 async fn get_studio(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.svc.repo.get_studio(&id) {
+    match app.svc.repo.get_studio(&id).await {
         Ok(Some(s)) => ok(&json!({ "id": s.id, "name": s.name, "matchKey": s.match_key })),
         Ok(None) => err(StatusCode::NOT_FOUND, "Not found"),
         Err(e) => internal(&e),
@@ -194,7 +207,7 @@ async fn get_studio(State(app): State<App>, Path(id): Path<String>) -> Response 
 }
 
 async fn invite(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let s = match host_guard(&app, &id, &headers) {
+    let s = match host_guard(&app, &id, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -205,17 +218,17 @@ async fn invite(State(app): State<App>, Path(id): Path<String>, headers: HeaderM
 }
 
 async fn list_destinations(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
-    match app.svc.repo.list_destinations(&id) {
+    match app.svc.repo.list_destinations(&id).await {
         Ok(list) => ok(&json!({ "destinations": list.iter().map(|d| to_public(&app, d)).collect::<Vec<_>>() })),
         Err(e) => internal(&e),
     }
 }
 
 async fn add_destination(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
     let b = match json_body(&body) {
@@ -248,24 +261,24 @@ async fn add_destination(State(app): State<App>, Path(id): Path<String>, headers
         enabled: b["enabled"] != Value::Bool(false),
         created_at: now_ms() as i64,
     };
-    if let Err(e) = app.svc.repo.add_destination(&d) {
+    if let Err(e) = app.svc.repo.add_destination(&d).await {
         return internal(&e);
     }
     ok(&json!({ "destination": to_public(&app, &d) }))
 }
 
 async fn update_destination(State(app): State<App>, Path((id, did)): Path<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
     let b = match json_body(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    if let Some(u) = b["url"].as_str().filter(|u| !u.is_empty()) {
-        if !RTMP.is_match(u) {
-            return err(StatusCode::BAD_REQUEST, "URL must start with rtmp:// or rtmps://");
-        }
+    if let Some(u) = b["url"].as_str().filter(|u| !u.is_empty())
+        && !RTMP.is_match(u)
+    {
+        return err(StatusCode::BAD_REQUEST, "URL must start with rtmp:// or rtmps://");
     }
     let key_enc = match b["key"].as_str().filter(|k| !k.is_empty()) {
         Some(k) => match app.svc.crypto.encrypt(js::trim(k)) {
@@ -280,31 +293,31 @@ async fn update_destination(State(app): State<App>, Path((id, did)): Path<(Strin
         key_enc,
         enabled: b.get("enabled").map(js::truthy),
     };
-    match app.svc.repo.update_destination(&did, &id, p) {
+    match app.svc.repo.update_destination(&did, &id, p).await {
         Ok(()) => ok(&json!({ "ok": true })),
         Err(e) => internal(&e),
     }
 }
 
 async fn delete_destination(State(app): State<App>, Path((id, did)): Path<(String, String)>, headers: HeaderMap) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
-    match app.svc.repo.delete_destination(&did, &id) {
+    match app.svc.repo.delete_destination(&did, &id).await {
         Ok(()) => ok(&json!({ "ok": true })),
         Err(e) => internal(&e),
     }
 }
 
 async fn put_stt(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
     let b = match json_body(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    match app.studios.load(&id) {
+    match app.studios.load(&id).await {
         Ok(Some(room)) => ok(&json!({ "stt": room.set_stt(&b) })),
         Ok(None) => err(StatusCode::NOT_FOUND, "Studio not found"),
         Err(e) => internal(&e),
@@ -312,14 +325,14 @@ async fn put_stt(State(app): State<App>, Path(id): Path<String>, headers: Header
 }
 
 async fn test_stt(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
     let b = match json_body(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let room = match app.studios.load(&id) {
+    let room = match app.studios.load(&id).await {
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "Studio not found"),
         Err(e) => return internal(&e),
@@ -339,7 +352,7 @@ fn extname(name: &str) -> String {
 }
 
 async fn upload_music(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, mut form: Multipart) -> Response {
-    if let Err(r) = host_guard(&app, &id, &headers) {
+    if let Err(r) = host_guard(&app, &id, &headers).await {
         return r;
     }
     let mut field = loop {
@@ -416,6 +429,13 @@ async fn fallback(State(app): State<App>, req: Request) -> Response {
         Err(never) => match never {},
     };
     if served.status() != StatusCode::NOT_FOUND {
+        let mut served = served;
+        // Vite puts a content hash in these names, so they never change
+        if path.starts_with("/assets/") && served.status().is_success() {
+            served
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+        }
         return served;
     }
     match ServeFile::new(dist.join("index.html")).oneshot(retry).await {
@@ -440,6 +460,7 @@ pub fn router(svc: Arc<Services>, studios: Arc<Studios>) -> Router {
         .allow_headers(AllowHeaders::mirror_request());
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/ready", get(ready))
         .route("/api/tts", get(tts))
         .route("/api/matches", get(matches))
         .route("/api/matches/{league}/{event}", get(match_detail))
@@ -454,6 +475,7 @@ pub fn router(svc: Arc<Services>, studios: Arc<Studios>) -> Router {
         .route("/uploads/{file}", get(serve_upload))
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(1_000_000))
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
         .layer(cors)
         .layer(axum::middleware::map_response(|mut r: Response| async move {
             r.headers_mut()

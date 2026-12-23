@@ -1,4 +1,5 @@
-//! One poller per match, however many studios watch it.
+//! One poller per match, however many studios watch it. With Redis, one across all servers: whoever
+//! holds the match lock polls ESPN and shares each update; the others poll only if it goes quiet.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,17 +7,36 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use cricstudio_engine::js::now_ms;
-use cricstudio_engine::{build_match_detail, normalize_scorepanel, CricketEvent, DemoReplay, EventDetector, MatchDetail, MatchListItem, DEMO_KEY};
-use serde_json::{json, Value};
+use cricstudio_engine::{CricketEvent, DEMO_KEY, DemoReplay, EventDetector, MatchDetail, MatchListItem, build_match_detail, normalize_scorepanel};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::bus::{Bus, BusSub, node_id};
 use crate::config::Config;
-use crate::espn::{strip_detail_logos, strip_list_logos, BallStore, EspnClient};
+use crate::espn::{BallStore, EspnClient, strip_detail_logos, strip_list_logos};
 
 #[derive(Clone)]
 pub struct MatchUpdate {
     pub detail: Arc<MatchDetail>,
     pub events: Vec<CricketEvent>,
+}
+
+/// A match update as it travels between servers.
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    detail: MatchDetail,
+    events: Vec<CricketEvent>,
+    #[serde(default)]
+    node: String,
+}
+
+fn lock_key(key: &str) -> String {
+    format!("lock:match:{key}")
+}
+
+fn snapshot_key(key: &str) -> String {
+    format!("cs:match:{key}")
 }
 
 struct PollerState {
@@ -32,6 +52,8 @@ struct Poller {
     state: Mutex<PollerState>,
     store: tokio::sync::Mutex<Option<BallStore>>,
     task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// updates polled by other servers
+    remote: Mutex<Option<BusSub>>,
 }
 
 impl Poller {
@@ -39,8 +61,7 @@ impl Poller {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn publish(&self, detail: MatchDetail, events: Vec<CricketEvent>) {
-        let detail = Arc::new(detail);
+    fn publish(&self, detail: Arc<MatchDetail>, events: Vec<CricketEvent>) {
         let mut st = self.lock();
         st.latest = Some(detail.clone());
         let update = MatchUpdate { detail, events };
@@ -57,7 +78,7 @@ impl Poller {
             let events = st.detector.process(demo.balls(), "in", now);
             (detail, events)
         };
-        self.publish(detail, events);
+        self.publish(Arc::new(detail), events);
     }
 }
 
@@ -83,6 +104,7 @@ impl Drop for Subscription {
 
 pub struct MatchHub {
     cfg: Arc<Config>,
+    bus: Bus,
     client: EspnClient,
     http: reqwest::Client,
     pollers: Mutex<HashMap<String, Arc<Poller>>>,
@@ -95,11 +117,12 @@ pub struct MatchHub {
 }
 
 impl MatchHub {
-    pub fn new(cfg: Arc<Config>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(cfg: Arc<Config>, bus: Bus) -> anyhow::Result<Arc<Self>> {
         let client = EspnClient::new()?;
         let http = reqwest::Client::builder().user_agent("CricStudio/1.0").build()?;
         Ok(Arc::new_cyclic(|me| Self {
             cfg,
+            bus,
             client,
             http,
             pollers: Mutex::new(HashMap::new()),
@@ -118,10 +141,10 @@ impl MatchHub {
 
     fn demo_item(&self) -> MatchListItem {
         let now = now_ms();
-        if let Some(p) = self.pollers().get(DEMO_KEY).cloned() {
-            if let Some(demo) = p.lock().demo.as_mut() {
-                return demo.list_item(now);
-            }
+        if let Some(p) = self.pollers().get(DEMO_KEY).cloned()
+            && let Some(demo) = p.lock().demo.as_mut()
+        {
+            return demo.list_item(now);
         }
         self.demo_preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner).list_item(now)
     }
@@ -129,10 +152,10 @@ impl MatchHub {
     async fn refresh_scorepanel(&self) -> Vec<MatchListItem> {
         let _gate = self.refresh_gate.lock().await;
         let ttl = self.cfg.scorepanel_ttl_ms as f64;
-        if let Some((at, data)) = self.scorepanel.lock().ok().and_then(|c| c.clone()) {
-            if now_ms() - at < ttl {
-                return data;
-            }
+        if let Some((at, data)) = self.scorepanel.lock().ok().and_then(|c| c.clone())
+            && now_ms() - at < ttl
+        {
+            return data;
         }
         match self.client.scorepanel().await {
             Ok(raw) => {
@@ -163,13 +186,13 @@ impl MatchHub {
             Some((at, data)) if now_ms() - at < self.cfg.scorepanel_ttl_ms as f64 => with_demo(data),
             Some((_, stale)) => {
                 // stale-while-revalidate: answer now, refresh in the background
-                if !self.refreshing.swap(true, Ordering::SeqCst) {
-                    if let Some(hub) = self.me.upgrade() {
-                        tokio::spawn(async move {
-                            hub.refresh_scorepanel().await;
-                            hub.refreshing.store(false, Ordering::SeqCst);
-                        });
-                    }
+                if !self.refreshing.swap(true, Ordering::SeqCst)
+                    && let Some(hub) = self.me.upgrade()
+                {
+                    tokio::spawn(async move {
+                        hub.refresh_scorepanel().await;
+                        hub.refreshing.store(false, Ordering::SeqCst);
+                    });
                 }
                 with_demo(stale)
             }
@@ -183,8 +206,8 @@ impl MatchHub {
 
     pub fn latest(&self, key: &str) -> Option<Arc<MatchDetail>> {
         let p = self.pollers().get(key).cloned()?;
-        let latest = p.lock().latest.clone();
-        latest
+
+        p.lock().latest.clone()
     }
 
     /// One-off detail fetch for the REST preview.
@@ -227,7 +250,22 @@ impl MatchHub {
                         }),
                         store: tokio::sync::Mutex::new(store),
                         task: Mutex::new(None),
+                        remote: Mutex::new(None),
                     });
+                    if !is_demo {
+                        let weak = Arc::downgrade(&p);
+                        let sub = self.bus.subscribe(&format!("match:{key}"), move |raw| {
+                            let Some(p) = weak.upgrade() else { return };
+                            match serde_json::from_str::<Wire>(raw) {
+                                Ok(w) if w.node != node_id() => p.publish(Arc::new(w.detail), w.events),
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("[bus] bad update for {}: {e}", p.key),
+                            }
+                        });
+                        if let Ok(mut r) = p.remote.lock() {
+                            *r = sub;
+                        }
+                    }
                     map.insert(key.to_string(), p.clone());
                     (p, true)
                 }
@@ -240,13 +278,11 @@ impl MatchHub {
             }
             st.listeners.insert(id, tx);
         }
-        if created {
-            if let Some(hub) = self.me.upgrade() {
-                let p = poller.clone();
-                let handle = tokio::spawn(async move { hub.run(p).await });
-                if let Ok(mut t) = poller.task.lock() {
-                    *t = Some(handle.abort_handle());
-                }
+        if created && let Some(hub) = self.me.upgrade() {
+            let p = poller.clone();
+            let handle = tokio::spawn(async move { hub.run(p).await });
+            if let Ok(mut t) = poller.task.lock() {
+                *t = Some(handle.abort_handle());
             }
         }
         Subscription {
@@ -268,6 +304,14 @@ impl MatchHub {
             map.remove(key);
             if let Some(t) = p.task.lock().ok().and_then(|mut t| t.take()) {
                 t.abort();
+            }
+            if let Ok(mut r) = p.remote.lock() {
+                r.take();
+            }
+            // let another server take over polling now, not when the lock expires
+            if self.bus.shared() && key != DEMO_KEY {
+                let (bus, lock) = (self.bus.clone(), lock_key(key));
+                tokio::spawn(async move { bus.release(&lock).await });
             }
         }
     }
@@ -292,7 +336,41 @@ impl MatchHub {
         }
     }
 
+    /// Another server is polling this match: start from its last snapshot, then rely on its updates.
+    async fn follow(&self, p: &Poller) -> u64 {
+        if p.lock().latest.is_none()
+            && let Ok(Some(raw)) = self.bus.get(&snapshot_key(&p.key)).await
+            && let Ok(d) = serde_json::from_str::<MatchDetail>(&raw)
+            && p.lock().latest.is_none()
+        {
+            p.publish(Arc::new(d), Vec::new());
+        }
+        self.cfg.poll_live_ms
+    }
+
+    /// How long the poll lock outlives a poll: three missed polls, so a dead server is replaced quickly.
+    fn lock_ttl(&self, p: &Poller) -> Duration {
+        let live = p.lock().latest.as_ref().is_none_or(|d| d.state == "in");
+        let every = if live { self.cfg.poll_live_ms } else { self.cfg.poll_idle_ms };
+        Duration::from_millis((every * 3).max(20_000))
+    }
+
+    async fn share(&self, p: &Poller, detail: &MatchDetail, events: &[CricketEvent]) -> anyhow::Result<()> {
+        let snapshot = serde_json::to_string(detail)?;
+        let wire = format!(
+            r#"{{"detail":{snapshot},"events":{},"node":{}}}"#,
+            serde_json::to_string(events)?,
+            serde_json::to_string(node_id())?
+        );
+        self.bus.publish(&format!("match:{}", p.key), &wire).await?;
+        self.bus.put(&snapshot_key(&p.key), &snapshot, Duration::from_secs(300)).await
+    }
+
     async fn poll_live(&self, p: &Poller) -> anyhow::Result<u64> {
+        // Redis down: every server polls for itself until it is back
+        if !self.bus.try_lock(&lock_key(&p.key), self.lock_ttl(p)).await.unwrap_or(true) {
+            return Ok(self.follow(p).await);
+        }
         let (league, event) = parse_match_key(&p.key);
         let mut guard = p.store.lock().await;
         let store = guard.as_mut().ok_or_else(|| anyhow::anyhow!("no store"))?;
@@ -303,7 +381,13 @@ impl MatchHub {
         strip_detail_logos(&self.http, &mut detail).await;
         let events = p.lock().detector.process(&balls, &detail.state, now);
         let next = if detail.state == "in" { self.cfg.poll_live_ms } else { self.cfg.poll_idle_ms };
-        p.publish(detail, events);
+        let detail = Arc::new(detail);
+        p.publish(detail.clone(), events.clone());
+        if self.bus.shared()
+            && let Err(e) = self.share(p, &detail, &events).await
+        {
+            tracing::warn!("[bus] sharing {} failed: {e}", p.key);
+        }
         Ok(next)
     }
 

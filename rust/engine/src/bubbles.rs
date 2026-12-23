@@ -1,6 +1,6 @@
 //! Server-side camera-frame sanitising (port of the parts of `shared/src/bubbles.ts` the server calls).
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::js::{self, to_number};
 

@@ -13,8 +13,8 @@ use cricstudio_engine::media::{encoder_args, prefer_video_copy, relay_args, rtmp
 use regex::{Regex, RegexBuilder};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::config::Config;
 use crate::state::{DestinationStatus, LiveStatus};
@@ -177,12 +177,12 @@ fn start(ffmpeg: &str, args: &[String], kind: Kind, tx: &UnboundedSender<Msg>) -
     if let Some(err) = child.stderr.take() {
         spawn_lines(err, kind, tx.clone());
     }
-    if let (Kind::Encoder(gen), Some(mut out)) = (kind, child.stdout.take()) {
+    if let (Kind::Encoder(epoch), Some(mut out)) = (kind, child.stdout.take()) {
         let out_tx = tx.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
             while let Ok(n) = out.read(&mut buf).await {
-                if n == 0 || out_tx.send(Msg::Out(gen, Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                if n == 0 || out_tx.send(Msg::Out(epoch, Bytes::copy_from_slice(&buf[..n]))).is_err() {
                     break;
                 }
             }
@@ -207,7 +207,7 @@ fn start(ffmpeg: &str, args: &[String], kind: Kind, tx: &UnboundedSender<Msg>) -
 struct Relay {
     target: StreamTarget,
     proc: Option<Proc>,
-    gen: u64,
+    epoch: u64,
     backoff: u64,
     live_since: f64,
     tail: Vec<String>,
@@ -282,9 +282,9 @@ impl Worker {
         }
         self.status.destinations[i].state = "connecting".into();
         let r = &mut self.relays[i];
-        r.gen += 1;
+        r.epoch += 1;
         r.live_since = 0.0;
-        let kind = Kind::Relay(i, r.gen);
+        let kind = Kind::Relay(i, r.epoch);
         let args = relay_args(&rtmp_url(&r.target.url, &r.target.key));
         match start(&self.cfg.ffmpeg_path, &args, kind, &self.tx) {
             Ok(p) => r.proc = Some(p),
@@ -295,8 +295,8 @@ impl Worker {
         self.emit_status(true);
     }
 
-    fn on_encoder_output(&mut self, gen: u64, buf: Bytes) {
-        if gen != self.enc_gen {
+    fn on_encoder_output(&mut self, epoch: u64, buf: Bytes) {
+        if epoch != self.enc_gen {
             return;
         }
         self.last_output = now_ms();
@@ -312,8 +312,8 @@ impl Worker {
         }
     }
 
-    fn on_encoder_line(&mut self, gen: u64, line: String) {
-        if gen != self.enc_gen {
+    fn on_encoder_line(&mut self, epoch: u64, line: String) {
+        if epoch != self.enc_gen {
             return;
         }
         let progress = PROGRESS.captures(&line).and_then(|c| c[2].parse::<f64>().ok());
@@ -331,8 +331,8 @@ impl Worker {
         }
     }
 
-    fn on_encoder_exit(&mut self, gen: u64, why: String) {
-        if gen != self.enc_gen {
+    fn on_encoder_exit(&mut self, epoch: u64, why: String) {
+        if epoch != self.enc_gen {
             return; // retired encoder, already replaced
         }
         self.encoder = None;
@@ -356,8 +356,8 @@ impl Worker {
         });
     }
 
-    fn on_relay_line(&mut self, i: usize, gen: u64, line: String) {
-        if self.relays[i].gen != gen {
+    fn on_relay_line(&mut self, i: usize, epoch: u64, line: String) {
+        if self.relays[i].epoch != epoch {
             return;
         }
         let up = RELAY_UP.is_match(&line);
@@ -370,8 +370,8 @@ impl Worker {
         }
     }
 
-    fn on_relay_exit(&mut self, i: usize, gen: u64) {
-        if self.relays[i].gen != gen {
+    fn on_relay_exit(&mut self, i: usize, epoch: u64) {
+        if self.relays[i].epoch != epoch {
             return;
         }
         self.relays[i].proc = None;
@@ -455,10 +455,12 @@ impl Worker {
             self.status.error = Some("Waiting for the program feed (producer reconnecting)…".into());
             self.emit_status(true);
         }
-        if now - self.last_ingest < 3000.0 && self.last_output != 0.0 && now - self.last_output > 15_000.0 {
-            if let Some(e) = &self.encoder {
-                e.kill.notify_one();
-            }
+        if now - self.last_ingest < 3000.0
+            && self.last_output != 0.0
+            && now - self.last_output > 15_000.0
+            && let Some(e) = &self.encoder
+        {
+            e.kill.notify_one();
         }
         self.emit_status(false);
     }
@@ -560,7 +562,7 @@ impl LivePipeline {
             .map(|target| Relay {
                 target,
                 proc: None,
-                gen: 0,
+                epoch: 0,
                 backoff: 1000,
                 live_since: 0.0,
                 tail: Vec::new(),

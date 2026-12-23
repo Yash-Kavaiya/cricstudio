@@ -140,17 +140,17 @@ impl EventDetector {
                 ));
             }
             self.track(b);
-            if let Some(bw) = b.bowler.as_ref().filter(|_| b.is_wicket) {
-                if self.bowler_streak.get(&bw.id).copied().unwrap_or(0) == 2 {
-                    events.push(make(
-                        "HATTRICK_WATCH",
-                        Some(b),
-                        "ON A HAT-TRICK!".into(),
-                        Some(format!("{} — two in two", bw.name)),
-                        Some(bw.name.clone()),
-                        None,
-                    ));
-                }
+            if let Some(bw) = b.bowler.as_ref().filter(|_| b.is_wicket)
+                && self.bowler_streak.get(&bw.id).copied().unwrap_or(0) == 2
+            {
+                events.push(make(
+                    "HATTRICK_WATCH",
+                    Some(b),
+                    "ON A HAT-TRICK!".into(),
+                    Some(format!("{} — two in two", bw.name)),
+                    Some(bw.name.clone()),
+                    None,
+                ));
             }
 
             if !b.is_wicket {

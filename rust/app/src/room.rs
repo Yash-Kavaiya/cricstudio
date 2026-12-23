@@ -1,7 +1,7 @@
 //! A live studio: state, automation, commentary and the stream, plus the room manager.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -9,44 +9,96 @@ use bytes::Bytes;
 use cricstudio_engine::facts::{event_facts, match_facts};
 use cricstudio_engine::js::{self, now_iso, now_ms};
 use cricstudio_engine::media::{cricket_hints, silent_wav};
-use cricstudio_engine::{CricketEvent, MatchDetail, MatchListItem, DEMO_KEY};
+use cricstudio_engine::{CricketEvent, DEMO_KEY, MatchDetail, MatchListItem};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use socketioxide::SocketIo;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
 use crate::automation::AutomationEngine;
+use crate::bus::Bus;
 use crate::catalog;
+use crate::cluster::{Cluster, Owner};
 use crate::commentator::{Commentator, Ctx as CommentaryCtx, Speak};
 use crate::config::Config;
 use crate::crypto::Crypto;
 use crate::hub::{MatchHub, MatchUpdate, Subscription};
+use crate::livekit::{EgressState, LiveKit};
 use crate::pipeline::{LivePipeline, PipelineEvent, StreamTarget};
-use crate::producer::{find_chrome, CloudProducer, ProducerEvent};
-use crate::speech::{self, gemini_commentary, gnani_speech, transcribe_with, translate_line, GeminiLine, SttRequest, TtsService, CLOUD_STT};
-use crate::state::{restore_state, spread, StudioState, PERSISTED};
+use crate::producer::{CloudProducer, ProducerEvent, find_chrome};
+use crate::speech::{self, CLOUD_STT, GeminiLine, SttRequest, TtsService, gemini_commentary, gnani_speech, transcribe_with, translate_line};
+use crate::state::{DestinationStatus, LiveStatus, PERSISTED, StudioState, restore_state, spread};
 use crate::store::{Repo, StudioRecord};
 
 /// Outgoing socket messages, delivered strictly in the order they were produced.
 pub enum Out {
     Room(String, String, Value),
+    /// Shared by every studio on the match, so it is never copied per studio.
+    Match(String, Arc<MatchDetail>),
     To(String, String, Value),
+}
+
+/// One ordered queue per group of studios: a studio's messages stay in order, and a busy studio
+/// only shares a queue with a few others.
+pub struct Outbox(Vec<UnboundedSender<Out>>);
+
+fn shard(id: &str, n: usize) -> usize {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    (h.finish() % n as u64) as usize
+}
+
+impl Outbox {
+    pub fn start(io: &SocketIo) -> Self {
+        let n = std::thread::available_parallelism().map_or(4, std::num::NonZero::get).clamp(2, 32);
+        Self(
+            (0..n)
+                .map(|_| {
+                    let (tx, mut rx) = unbounded_channel();
+                    let io = io.clone();
+                    tokio::spawn(async move {
+                        while let Some(msg) = rx.recv().await {
+                            match msg {
+                                Out::Room(room, event, data) => drop(io.to(room).emit(event, &data).await),
+                                Out::Match(room, d) => drop(io.to(room).emit("match:update", &*d).await),
+                                Out::To(sid, event, data) => {
+                                    if let Some(s) = sid.parse().ok().and_then(|id| io.get_socket(id)) {
+                                        let _ = s.emit(event, &data);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    tx
+                })
+                .collect(),
+        )
+    }
+
+    fn send(&self, studio: &str, msg: Out) {
+        let _ = self.0[shard(studio, self.0.len())].send(msg);
+    }
 }
 
 pub struct Services {
     pub cfg: Arc<Config>,
-    pub out: UnboundedSender<Out>,
+    pub out: Outbox,
     pub io: SocketIo,
+    pub bus: Bus,
+    pub cluster: Cluster,
+    pub livekit: Option<LiveKit>,
     pub hub: Arc<MatchHub>,
     pub repo: Arc<Repo>,
     pub crypto: Crypto,
     pub tts: TtsService,
     pub http: reqwest::Client,
 }
+
+const LIVE_LEASE: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +134,11 @@ pub struct Inner {
     persist_task: Option<AbortHandle>,
     persist_due_by: f64,
     saved: Option<(String, String)>,
+    saved_match: Option<String>,
+    /// another server owns this studio now: nothing here may be saved
+    evicted: bool,
+    lease: Option<AbortHandle>,
+    egress: Option<(String, AbortHandle)>,
     post_since: f64,
     stt_keys: Map<String, Value>,
     gemini_down_until: f64,
@@ -94,6 +151,15 @@ pub struct Inner {
 }
 
 impl Inner {
+    fn stop_encoders(&mut self) {
+        if let Some(p) = self.pipeline.take() {
+            p.stop();
+        }
+        if let Some(c) = self.cloud.take() {
+            c.stop();
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         self.pipeline.as_ref().is_some_and(LivePipeline::running)
     }
@@ -129,11 +195,7 @@ impl Inner {
             return lang;
         }
         let gnani = self.state.ap_str("voiceEngine") == Some("gnani") && self.stt_key(crypto, "gnani").is_some() && now_ms() >= self.gnani_down_until;
-        if gnani {
-            lang
-        } else {
-            "hi-IN".into()
-        }
+        if gnani { lang } else { "hi-IN".into() }
     }
 }
 
@@ -172,6 +234,10 @@ pub struct Room {
     pub record: StudioRecord,
     pub svc: Arc<Services>,
     inner: Mutex<Inner>,
+    /// one save at a time, so an older snapshot never overwrites a newer one
+    save_gate: tokio::sync::Mutex<()>,
+    /// starting and stopping the stream never interleave
+    live_gate: tokio::sync::Mutex<()>,
     me: Weak<Room>,
 }
 
@@ -186,6 +252,8 @@ impl Room {
             record,
             svc,
             me: me.clone(),
+            save_gate: tokio::sync::Mutex::default(),
+            live_gate: tokio::sync::Mutex::default(),
             inner: Mutex::new(Inner {
                 state,
                 automation: AutomationEngine::default(),
@@ -202,6 +270,10 @@ impl Room {
                 persist_task: None,
                 persist_due_by: 0.0,
                 saved: None,
+                saved_match: initial_match.clone(),
+                evicted: false,
+                lease: None,
+                egress: None,
                 post_since: 0.0,
                 stt_keys,
                 gemini_down_until: 0.0,
@@ -224,6 +296,10 @@ impl Room {
             if let Some(k) = initial_match {
                 room.set_match_locked(&mut g, Some(k));
             }
+        }
+        if room.svc.livekit.is_some() && room.lock().state.want_live {
+            let r = room.clone();
+            tokio::spawn(async move { r.adopt_egress().await });
         }
         room
     }
@@ -253,13 +329,13 @@ impl Room {
 
     pub fn emit_room(&self, event: &str, data: impl Serialize) {
         if let Ok(v) = serde_json::to_value(data) {
-            let _ = self.svc.out.send(Out::Room(self.room_name.clone(), event.to_string(), v));
+            self.svc.out.send(&self.id, Out::Room(self.room_name.clone(), event.to_string(), v));
         }
     }
 
     pub fn emit_to(&self, sid: &str, event: &str, data: impl Serialize) {
         if let Ok(v) = serde_json::to_value(data) {
-            let _ = self.svc.out.send(Out::To(sid.to_string(), event.to_string(), v));
+            self.svc.out.send(&self.id, Out::To(sid.to_string(), event.to_string(), v));
         }
     }
 
@@ -283,7 +359,7 @@ impl Room {
                     serde_json::to_value(&g.state)
                 };
                 if let Ok(v) = snapshot {
-                    let _ = r.svc.out.send(Out::Room(r.room_name.clone(), "studio:state".into(), v));
+                    r.svc.out.send(&r.id, Out::Room(r.room_name.clone(), "studio:state".into(), v));
                 }
             });
         }
@@ -298,44 +374,82 @@ impl Room {
             t.abort();
         }
         let wait = (g.persist_due_by - now).clamp(0.0, 1500.0) as u64;
+        self.persist_in(g, Duration::from_millis(wait));
+    }
+
+    fn persist_in(&self, g: &mut Inner, wait: Duration) {
         let weak = self.me.clone();
         g.persist_task = Some(
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-                if let Some(r) = weak.upgrade() {
-                    r.persist();
-                }
+                tokio::time::sleep(wait).await;
+                let Some(r) = weak.upgrade() else { return };
+                // from here on a new commit schedules another save instead of cancelling this one
+                r.lock().persist_task = None;
+                r.persist().await;
             })
             .abort_handle(),
         );
     }
 
-    pub fn persist(&self) {
-        let mut g = self.lock();
-        if let Some(t) = g.persist_task.take() {
-            t.abort();
-        }
-        g.persist_due_by = 0.0;
-        let Ok(Value::Object(all)) = serde_json::to_value(&g.state) else { return };
-        let mut out = Map::new();
-        for k in PERSISTED {
-            if let Some(v) = all.get(k) {
-                out.insert(k.to_string(), v.clone());
+    /// Write whatever changed since the last save. A failed save is retried until it works.
+    pub async fn persist(&self) {
+        let _gate = self.save_gate.lock().await;
+        let (settings, name, key, settings_dirty, key_dirty) = {
+            let mut g = self.lock();
+            if g.evicted {
+                return;
+            }
+            if let Some(t) = g.persist_task.take() {
+                t.abort();
+            }
+            g.persist_due_by = 0.0;
+            let Ok(Value::Object(mut all)) = serde_json::to_value(&g.state) else { return };
+            let mut out = Map::new();
+            for k in PERSISTED {
+                if let Some(v) = all.get_mut(k) {
+                    out.insert(k.to_string(), v.take());
+                }
+            }
+            out.insert("sttKeys".into(), Value::Object(g.stt_keys.clone()));
+            let Ok(settings) = js::stringify(&out) else { return };
+            let name = g.state.name.clone();
+            let same = g.saved.as_ref().is_some_and(|(s, n)| *s == settings && *n == name);
+            let key = g.state.match_key.clone();
+            let key_dirty = key != g.saved_match;
+            (settings, name, key, !same, key_dirty)
+        };
+        let repo = &self.svc.repo;
+        let mut result = Ok(());
+        if key_dirty {
+            result = repo.set_match_key(&self.id, key.as_deref()).await;
+            if result.is_ok() {
+                self.lock().saved_match = key;
             }
         }
-        out.insert("sttKeys".into(), Value::Object(g.stt_keys.clone()));
-        let Ok(settings) = js::stringify(&out) else { return };
-        let name = g.state.name.clone();
-        if g.saved.as_ref().is_some_and(|(s, n)| *s == settings && *n == name) {
-            return;
-        }
-        match self.svc.repo.save_settings(&self.id, &settings, &name) {
-            Ok(()) => g.saved = Some((settings, name)),
-            Err(e) => {
-                g.saved = None; // retry on the next save
-                tracing::warn!("[studio] persist {} failed: {e}", self.id);
+        if settings_dirty && result.is_ok() {
+            result = repo.save_settings(&self.id, &settings, &name).await;
+            if result.is_ok() {
+                self.lock().saved = Some((settings, name));
             }
         }
+        if let Err(e) = result {
+            tracing::warn!("[studio] saving {} failed, will retry: {e:#}", self.id);
+            let mut g = self.lock();
+            if g.persist_task.is_none() {
+                self.persist_in(&mut g, Duration::from_secs(5));
+            }
+        }
+    }
+
+    fn persist_soon(&self) {
+        if let Some(r) = self.me.upgrade() {
+            tokio::spawn(async move { r.persist().await });
+        }
+    }
+
+    /// True when the database has everything.
+    fn is_saved(&self) -> bool {
+        self.lock().persist_task.is_none()
     }
 
     fn automation_tick(&self) {
@@ -379,8 +493,8 @@ impl Room {
             });
             g.match_sub = Some((sub, task.abort_handle()));
         }
-        if let Err(e) = self.svc.repo.set_match_key(&self.id, key.as_deref()) {
-            tracing::warn!("[studio] saving match for {} failed: {e}", self.id);
+        if key != g.saved_match {
+            self.persist_soon();
         }
         self.commit(g);
     }
@@ -391,7 +505,7 @@ impl Room {
             let mut guard = self.lock();
             let g = &mut *guard;
             g.latest = Some(u.detail.clone());
-            self.emit_room("match:update", &*u.detail);
+            self.svc.out.send(&self.id, Out::Match(self.room_name.clone(), u.detail.clone()));
             if first && g.state.ap_bool("enabled") {
                 let title = g.state.brand["title"].as_str().unwrap_or("").to_string();
                 speak.extend(g.commentary(|c, cx| c.intro(&title, cx)));
@@ -792,10 +906,11 @@ impl Room {
         }
     }
 
-    pub fn load_targets(&self) -> anyhow::Result<Vec<StreamTarget>> {
+    pub async fn load_targets(&self) -> anyhow::Result<Vec<StreamTarget>> {
         self.svc
             .repo
-            .list_destinations(&self.id)?
+            .list_destinations(&self.id)
+            .await?
             .into_iter()
             .filter(|d| d.enabled)
             .map(|d| {
@@ -810,7 +925,8 @@ impl Room {
             .collect()
     }
 
-    pub fn start_live(&self, broadcaster: &str) -> Result<(), String> {
+    pub async fn start_live(&self, broadcaster: &str) -> Result<(), String> {
+        let _gate = self.live_gate.lock().await;
         let cfg = self.svc.cfg.clone();
         if self.lock().is_live() {
             return Err("Already live".into());
@@ -818,12 +934,18 @@ impl Room {
         if cfg.streaming_disabled {
             return Err("Live streaming is off on this hosted site: Vercel cuts every connection after ~5 minutes, which ends YouTube streams. Run CricStudio on your PC and go live from there.".into());
         }
-        let targets = self.load_targets().map_err(|e| e.to_string())?;
+        let targets = self.load_targets().await.map_err(|e| e.to_string())?;
         if targets.is_empty() {
             return Err("Add and enable at least one destination (YouTube, Facebook, X, Twitch…).".into());
         }
         if broadcaster == "cloud" && find_chrome(&cfg).is_none() {
             return Err("Cloud producer needs Chrome/Chromium on the server (set CHROME_PATH).".into());
+        }
+        // one encoder per studio across all servers: two would fight over the same stream keys
+        match self.svc.bus.try_lock(&self.lease_key(), LIVE_LEASE).await {
+            Ok(true) => {}
+            Ok(false) => return Err("This studio is already streaming from another server instance. Try again in ~20 seconds.".into()),
+            Err(e) => tracing::warn!("[studio] going live without the shared lease, Redis is unreachable: {e}"),
         }
         let (tx, mut rx) = unbounded_channel();
         let pipeline = LivePipeline::start(cfg, targets, broadcaster, tx);
@@ -831,6 +953,7 @@ impl Room {
             let mut g = self.lock();
             g.pipeline_gen += 1;
             g.pipeline = Some(pipeline);
+            self.start_lease(&mut g);
             g.state.live.broadcaster = Some(broadcaster.to_string());
             g.state.want_live = true;
             if broadcaster == "cloud" {
@@ -854,7 +977,145 @@ impl Room {
             let mut g = self.lock();
             self.commit(&mut g);
         }
-        self.persist();
+        self.persist_soon();
+        Ok(())
+    }
+
+    fn lease_key(&self) -> String {
+        format!("cs:live:{}", self.id)
+    }
+
+    /// Renew the live lease; if another server took it, stop our copy of the stream.
+    fn start_lease(&self, g: &mut Inner) {
+        if !self.svc.bus.shared() {
+            return;
+        }
+        let weak = self.me.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(r) = weak.upgrade() else { return };
+                // Redis unreachable: stay on air
+                if r.svc.bus.try_lock(&r.lease_key(), LIVE_LEASE).await.unwrap_or(true) {
+                    continue;
+                }
+                r.log_to_host("Another server instance took over this live stream — stopping the duplicate here.".into());
+                let mut g = r.lock();
+                g.lease = None;
+                g.stop_encoders();
+                return;
+            }
+        });
+        if let Some(old) = g.lease.replace(task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    async fn release_lease(&self) {
+        let held = self.lock().lease.take();
+        if let Some(t) = held {
+            t.abort();
+            self.svc.bus.release(&self.lease_key()).await;
+        }
+    }
+
+    /* ---------------- LiveKit egress ---------------- */
+
+    /// Go live through LiveKit: its egress service renders the program page and pushes RTMP.
+    pub async fn start_livekit(&self, lk: &LiveKit, program_token: &str) -> Result<(), String> {
+        let _gate = self.live_gate.lock().await;
+        if self.lock().egress.is_some() {
+            return Err("Already live".into());
+        }
+        let targets = self.load_targets().await.map_err(|e| e.to_string())?;
+        if targets.is_empty() {
+            return Err("Add and enable at least one destination.".into());
+        }
+        let url = format!("{}/program/{}?k={}", self.svc.cfg.public_url, self.id, urlencoding::encode(program_token));
+        let id = lk.start_egress(&url, &targets).await.map_err(|e| e.to_string())?;
+        self.on_egress(id, Some(url), &targets);
+        self.persist_soon();
+        Ok(())
+    }
+
+    /// A restarted server finds the egress it (or a dead server) started and keeps watching it.
+    async fn adopt_egress(self: Arc<Self>) {
+        let Some(lk) = &self.svc.livekit else { return };
+        for wait in [1, 5, 15, 30, 60] {
+            match lk.find(&self.id).await {
+                Ok(Some(id)) => {
+                    let targets = self.load_targets().await.unwrap_or_default();
+                    self.on_egress(id, None, &targets);
+                    return;
+                }
+                Ok(None) => {
+                    self.egress_ended("The LiveKit stream ended while the server was away. Press Go live to restart it.".into());
+                    return;
+                }
+                Err(e) => tracing::warn!("[livekit] looking for the stream of {}: {e}", self.id),
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    }
+
+    fn on_egress(&self, id: String, url: Option<String>, targets: &[StreamTarget]) {
+        let mut g = self.lock();
+        if g.egress.is_some() || g.evicted {
+            return;
+        }
+        g.state.want_live = true;
+        g.state.live = LiveStatus {
+            state: "live".into(),
+            mode: "livekit".into(),
+            broadcaster: Some("cloud".into()),
+            started_at: Some(now_ms()),
+            destinations: targets
+                .iter()
+                .map(|t| DestinationStatus {
+                    id: t.id.clone(),
+                    platform: t.platform.clone(),
+                    name: t.name.clone(),
+                    state: "live".into(),
+                    ..DestinationStatus::default()
+                })
+                .collect(),
+            ..LiveStatus::default()
+        };
+        let task = tokio::spawn(watch_egress(self.me.clone(), id.clone(), url));
+        g.egress = Some((id, task.abort_handle()));
+        self.commit(&mut g);
+    }
+
+    fn egress_ended(&self, why: String) {
+        let mut g = self.lock();
+        g.egress = None;
+        g.state.want_live = false;
+        g.state.live.mode = "livekit".into();
+        g.state.live.state = "error".into();
+        g.state.live.error = Some(why);
+        for d in &mut g.state.live.destinations {
+            d.state = "idle".into();
+        }
+        self.commit(&mut g);
+    }
+
+    /// Ends the egress. If LiveKit cannot confirm it, the studio stays live rather than hide a running stream.
+    pub async fn stop_livekit(&self, lk: &LiveKit) -> Result<(), String> {
+        let _gate = self.live_gate.lock().await;
+        let known = self.lock().egress.as_ref().map(|(id, _)| id.clone());
+        let id = match known {
+            Some(id) => Some(id),
+            None => lk.find(&self.id).await.map_err(|e| e.to_string())?,
+        };
+        if let Some(id) = id
+            && let Err(e) = lk.stop_egress(&id).await
+            && !matches!(lk.state(&id).await, Ok(EgressState::Ended(_)))
+        {
+            return Err(format!("Could not stop the stream: {e}"));
+        }
+        if let Some((_, watch)) = self.lock().egress.take() {
+            watch.abort();
+        }
         Ok(())
     }
 
@@ -990,34 +1251,20 @@ impl Room {
     }
 
     /// Server shutting down: stop cleanly but keep `wantLive` so it resumes on the next boot.
-    pub fn suspend_live(&self) {
-        {
-            let mut g = self.lock();
-            if !g.is_live() {
-                return;
-            }
-            if let Some(p) = g.pipeline.take() {
-                p.stop();
-            }
-            if let Some(c) = g.cloud.take() {
-                c.stop();
-            }
-        }
-        self.persist();
+    pub async fn suspend_live(&self) {
+        self.lock().stop_encoders();
+        self.release_lease().await;
+        self.persist().await;
     }
 
-    pub fn stop_live(&self) {
+    pub async fn stop_live(&self) {
+        let _gate = self.live_gate.lock().await;
         let producer = {
             let mut guard = self.lock();
             let g = &mut *guard;
             self.stream_log(g, "stop requested (End broadcast)".into());
             g.state.want_live = false;
-            if let Some(p) = g.pipeline.take() {
-                p.stop();
-            }
-            if let Some(c) = g.cloud.take() {
-                c.stop();
-            }
+            g.stop_encoders();
             g.state.live.state = "idle".into();
             g.state.live.started_at = None;
             g.state.live.error = None;
@@ -1030,18 +1277,19 @@ impl Room {
         if let Some(id) = producer {
             self.emit_to(&id, "producer:stop", ());
         }
-        self.persist();
+        self.release_lease().await;
+        self.persist().await;
     }
 
     /// Host browser rejoined: if the show should be live from it, restart and ask it to send.
-    pub fn resume_host_stream(&self, sid: &str) {
+    pub async fn resume_host_stream(&self, sid: &str) {
         {
             let g = self.lock();
-            if !g.state.want_live || g.is_live() || g.state.live.broadcaster.as_deref().unwrap_or("host") != "host" {
+            if self.svc.livekit.is_some() || !g.state.want_live || g.is_live() || g.state.live.broadcaster.as_deref().unwrap_or("host") != "host" {
                 return;
             }
         }
-        let res = self.start_live("host");
+        let res = self.start_live("host").await;
         let msg = match &res {
             Ok(()) => "ok".to_string(),
             Err(e) => e.clone(),
@@ -1143,7 +1391,7 @@ impl Room {
             self.commit(g);
             stt
         };
-        self.persist();
+        self.persist_soon();
         result
     }
 
@@ -1154,10 +1402,11 @@ impl Room {
             let chosen = g.state.stt["provider"].as_str().unwrap_or("browser").to_string();
             let mut order: Vec<(String, String)> = Vec::new();
             for p in std::iter::once(chosen.as_str()).chain(CLOUD_STT) {
-                if p != "browser" && !order.iter().any(|(x, _)| x == p) {
-                    if let Some(k) = g.stt_key(&self.svc.crypto, p) {
-                        order.push((p.to_string(), k));
-                    }
+                if p != "browser"
+                    && !order.iter().any(|(x, _)| x == p)
+                    && let Some(k) = g.stt_key(&self.svc.crypto, p)
+                {
+                    order.push((p.to_string(), k));
                 }
             }
             (
@@ -1318,24 +1567,79 @@ impl Room {
         ev
     }
 
-    pub fn dispose(&self) {
+    /// Stop everything this room runs.
+    fn shut(&self) {
+        let mut g = self.lock();
+        for t in g.timers.drain(..) {
+            t.abort();
+        }
+        if let Some((sub, task)) = g.match_sub.take() {
+            drop(sub);
+            task.abort();
+        }
+        if let Some(t) = g.host_left.take() {
+            t.abort();
+        }
+        if let Some((_, watch)) = g.egress.take() {
+            watch.abort(); // the egress itself runs in LiveKit and carries on
+        }
+        g.stop_encoders();
+    }
+}
+
+/// Follows a LiveKit egress and starts a new one if it dies mid-show.
+async fn watch_egress(room: Weak<Room>, mut id: String, url: Option<String>) {
+    let mut backoff = 2u64;
+    let mut healthy = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Some(r) = room.upgrade() else { return };
+        let Some(lk) = &r.svc.livekit else { return };
+        let why = match lk.state(&id).await {
+            Ok(EgressState::Running) => {
+                healthy += 1;
+                if healthy == 12 {
+                    backoff = 2; // fine for a minute
+                }
+                continue;
+            }
+            Ok(EgressState::Ended(why)) => why,
+            Err(_) => continue, // LiveKit unreachable says nothing about the stream itself
+        };
+        healthy = 0;
+        r.log_to_host(format!("[livekit] stream ended: {why}"));
+        let Some(url) = &url else {
+            r.egress_ended(format!("LiveKit stream ended: {why}. Press Go live to restart it."));
+            return;
+        };
         {
-            let mut g = self.lock();
-            for t in g.timers.drain(..) {
-                t.abort();
-            }
-            if let Some((sub, task)) = g.match_sub.take() {
-                drop(sub);
-                task.abort();
-            }
-            if let Some(p) = g.pipeline.take() {
-                p.stop();
-            }
-            if let Some(c) = g.cloud.take() {
-                c.stop();
+            let mut g = r.lock();
+            g.state.live.state = "reconnecting".into();
+            g.state.live.error = Some(why);
+            g.state.live.reconnects = Some(g.state.live.reconnects.unwrap_or(0) + 1);
+            r.commit_with(&mut g, false);
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(60);
+            // the gate keeps End broadcast from racing a restart
+            let _gate = r.live_gate.lock().await;
+            let targets = r.load_targets().await.unwrap_or_default();
+            match lk.start_egress(url, &targets).await {
+                Ok(new) => {
+                    let mut g = r.lock();
+                    id.clone_from(&new);
+                    if let Some(e) = &mut g.egress {
+                        e.0 = new;
+                    }
+                    g.state.live.state = "live".into();
+                    g.state.live.error = None;
+                    r.commit_with(&mut g, false);
+                    break;
+                }
+                Err(e) => r.log_to_host(format!("[livekit] restart failed: {e}")),
             }
         }
-        self.persist();
     }
 }
 
@@ -1363,7 +1667,8 @@ pub struct CommentaryTest {
 pub struct Studios {
     pub svc: Arc<Services>,
     rooms: Mutex<HashMap<String, Arc<Room>>>,
-    pub loads: AtomicU64,
+    /// striped so that one slow load only holds up a few other studios
+    loading: [tokio::sync::Mutex<()>; 32],
 }
 
 impl Studios {
@@ -1371,7 +1676,7 @@ impl Studios {
         Arc::new(Self {
             svc,
             rooms: Mutex::new(HashMap::new()),
-            loads: AtomicU64::new(0),
+            loading: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         })
     }
 
@@ -1383,38 +1688,79 @@ impl Studios {
         self.rooms().get(id).cloned()
     }
 
-    pub fn load(&self, id: &str) -> anyhow::Result<Option<Arc<Room>>> {
-        let mut rooms = self.rooms();
-        if let Some(r) = rooms.get(id) {
-            return Ok(Some(r.clone()));
+    pub async fn load(&self, id: &str) -> anyhow::Result<Option<Arc<Room>>> {
+        if let Some(r) = self.get(id) {
+            return Ok(Some(r));
         }
-        let Some(rec) = self.svc.repo.get_studio(id)? else { return Ok(None) };
+        let _gate = self.loading[shard(id, self.loading.len())].lock().await;
+        if let Some(r) = self.get(id) {
+            return Ok(Some(r));
+        }
+        let Some(rec) = self.svc.repo.get_studio(id).await? else { return Ok(None) };
+        if matches!(self.svc.cluster.claim(id).await, Owner::Other(_)) {
+            anyhow::bail!("This studio is open on another server. Please try again.");
+        }
         let room = Room::new(rec, self.svc.clone());
-        rooms.insert(id.to_string(), room.clone());
-        self.loads.fetch_add(1, Ordering::Relaxed);
+        self.rooms().insert(id.to_string(), room.clone());
         Ok(Some(room))
     }
 
-    pub fn maybe_unload(&self, id: &str) {
-        let mut rooms = self.rooms();
-        let Some(room) = rooms.get(id).cloned() else { return };
-        let idle = {
-            let g = room.lock();
+    pub async fn maybe_unload(&self, id: &str) {
+        let Some(room) = self.get(id) else { return };
+        let idle = |r: &Room| {
+            let g = r.lock();
             g.state.participants.is_empty() && !g.keep_alive()
         };
-        if idle {
+        if !idle(&room) {
+            return;
+        }
+        // save before letting go, so a rejoin never reads older settings
+        loop {
+            room.persist().await;
+            if room.is_saved() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await; // the database is down: hold on to the changes
+            if !idle(&room) {
+                return;
+            }
+        }
+        let _gate = self.loading[shard(id, self.loading.len())].lock().await;
+        {
+            let mut rooms = self.rooms();
+            // someone may have joined while we were saving
+            if !idle(&room) || !rooms.get(id).is_some_and(|r| Arc::ptr_eq(r, &room)) {
+                return;
+            }
             rooms.remove(id);
-            drop(rooms);
-            room.dispose();
+        }
+        room.shut();
+        room.release_lease().await;
+        room.persist().await;
+    }
+
+    /// Another server owns this studio now: drop our copy without saving and have its clients
+    /// reconnect, which routes them to the new owner.
+    pub async fn evict(&self, id: &str) {
+        let Some(room) = self.rooms().remove(id) else { return };
+        let sockets: Vec<String> = {
+            let mut g = room.lock();
+            g.evicted = true;
+            g.state.participants.iter().map(|p| p.id.clone()).collect()
+        };
+        room.shut();
+        room.release_lease().await;
+        for sid in sockets {
+            if let Some(s) = sid.parse().ok().and_then(|sid| self.svc.io.get_socket(sid)) {
+                let _ = s.emit("studio:moved", &());
+                s.close_connection();
+            }
         }
     }
 
-    pub fn suspend_all(&self) {
+    pub async fn suspend_all(&self) {
         let all: Vec<Arc<Room>> = self.rooms().values().cloned().collect();
-        for r in all {
-            r.suspend_live();
-            r.persist();
-        }
+        futures_util::future::join_all(all.iter().map(|r| r.suspend_live())).await;
     }
 
     pub fn stats(&self) -> Value {

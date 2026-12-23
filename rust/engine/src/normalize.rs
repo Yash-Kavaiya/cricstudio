@@ -111,11 +111,7 @@ pub fn clean_dismissal(text: &str) -> String {
     if let Some(m) = how.find(t) {
         t = &t[m.start()..];
     }
-    if t.is_empty() {
-        text.to_string()
-    } else {
-        t.to_string()
-    }
+    if t.is_empty() { text.to_string() } else { t.to_string() }
 }
 
 fn dismissal_code(code: &str) -> Option<&'static str> {
@@ -472,10 +468,10 @@ pub fn build_over_summaries(balls: &[Ball], innings: f64) -> (Vec<OverSummary>, 
     }
     overs.sort_by(|a, b| cmp(a.over, b.over));
     for o in &mut overs {
-        if let Some(last) = ib.iter().rev().find(|b| b.over_number == o.over) {
-            if last.over_runs >= o.runs {
-                o.runs = last.over_runs;
-            }
+        if let Some(last) = ib.iter().rev().find(|b| b.over_number == o.over)
+            && last.over_runs >= o.runs
+        {
+            o.runs = last.over_runs;
         }
     }
     (overs, fow)
@@ -510,11 +506,7 @@ pub fn build_match_detail(league_id: &str, event_id: &str, summary: &Value, ball
             let t = &c["team"];
             let color = if truthy(&t["color"]) {
                 let col = js::to_string(&t["color"]);
-                if col.starts_with('#') {
-                    col
-                } else {
-                    format!("#{col}")
-                }
+                if col.starts_with('#') { col } else { format!("#{col}") }
             } else {
                 "#1a73e8".to_string()
             };
@@ -534,10 +526,10 @@ pub fn build_match_detail(league_id: &str, event_id: &str, summary: &Value, ball
 
     let mut dismissal_map = HashMap::new();
     for b in balls {
-        if let (true, Some(bat), Some(text)) = (b.is_wicket, &b.batsman, &b.dismissal_text) {
-            if !text.is_empty() {
-                dismissal_map.insert(bat.id.clone(), clean_dismissal(text));
-            }
+        if let (true, Some(bat), Some(text)) = (b.is_wicket, &b.batsman, &b.dismissal_text)
+            && !text.is_empty()
+        {
+            dismissal_map.insert(bat.id.clone(), clean_dismissal(text));
         }
     }
 
@@ -598,10 +590,10 @@ pub fn build_match_detail(league_id: &str, event_id: &str, summary: &Value, ball
     if let Some(c) = cur {
         if let Some(l) = last_cur {
             for bb in [&l.batsman, &l.non_striker].into_iter().flatten() {
-                if let Some(line) = c.batting.iter().find(|x| x.id == bb.id) {
-                    if line.not_out {
-                        current_batters.push(line.clone());
-                    }
+                if let Some(line) = c.batting.iter().find(|x| x.id == bb.id)
+                    && line.not_out
+                {
+                    current_batters.push(line.clone());
                 }
             }
         }
@@ -612,24 +604,24 @@ pub fn build_match_detail(league_id: &str, event_id: &str, summary: &Value, ball
                 }
             }
         }
-        if current_batters.is_empty() {
-            if let Some(l) = last_cur {
-                for bb in [&l.batsman, &l.non_striker].into_iter().flatten() {
-                    current_batters.push(BatterLine {
-                        id: bb.id.clone(),
-                        name: bb.name.clone(),
-                        position: 0.0,
-                        runs: bb.runs,
-                        balls: bb.balls,
-                        fours: bb.fours,
-                        sixes: bb.sixes,
-                        sr: if bb.balls != 0.0 { bb.runs / bb.balls * 100.0 } else { 0.0 },
-                        dismissal: "not out".into(),
-                        not_out: true,
-                        batted: true,
-                        ..BatterLine::default()
-                    });
-                }
+        if current_batters.is_empty()
+            && let Some(l) = last_cur
+        {
+            for bb in [&l.batsman, &l.non_striker].into_iter().flatten() {
+                current_batters.push(BatterLine {
+                    id: bb.id.clone(),
+                    name: bb.name.clone(),
+                    position: 0.0,
+                    runs: bb.runs,
+                    balls: bb.balls,
+                    fours: bb.fours,
+                    sixes: bb.sixes,
+                    sr: if bb.balls != 0.0 { bb.runs / bb.balls * 100.0 } else { 0.0 },
+                    dismissal: "not out".into(),
+                    not_out: true,
+                    batted: true,
+                    ..BatterLine::default()
+                });
             }
         }
         current_batters.truncate(2);
@@ -678,25 +670,26 @@ pub fn build_match_detail(league_id: &str, event_id: &str, summary: &Value, ball
     let target = cur.map_or(0.0, |c| c.target);
     let mut need = None;
     let mut rrr = None;
-    if let Some(c) = cur {
-        if target > 0.0 && state == "in" {
-            let limit = if c.ball_limit != 0.0 {
-                c.ball_limit
-            } else {
-                last_ball.map_or(0.0, |b| b.ball_limit)
-            };
-            let used = num_or(stat(&cur_stats, "balls"), overs_to_balls(c.overs, 6.0));
-            let remaining = if limit != 0.0 { (limit - used).max(0.0) } else { 0.0 };
-            let n = RunsBalls {
-                runs: (target - c.runs).max(0.0),
-                balls: remaining,
-            };
-            rrr = Some(num_or(
-                stat(&cur_stats, "requiredRunRate"),
-                if remaining != 0.0 { n.runs / remaining * 6.0 } else { 0.0 },
-            ));
-            need = Some(n);
-        }
+    if let Some(c) = cur
+        && target > 0.0
+        && state == "in"
+    {
+        let limit = if c.ball_limit != 0.0 {
+            c.ball_limit
+        } else {
+            last_ball.map_or(0.0, |b| b.ball_limit)
+        };
+        let used = num_or(stat(&cur_stats, "balls"), overs_to_balls(c.overs, 6.0));
+        let remaining = if limit != 0.0 { (limit - used).max(0.0) } else { 0.0 };
+        let n = RunsBalls {
+            runs: (target - c.runs).max(0.0),
+            balls: remaining,
+        };
+        rrr = Some(num_or(
+            stat(&cur_stats, "requiredRunRate"),
+            if remaining != 0.0 { n.runs / remaining * 6.0 } else { 0.0 },
+        ));
+        need = Some(n);
     }
 
     let notes = arr(&summary["notes"]);

@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde::Serialize;
-use serde_json::ser::{Formatter, Serializer};
 use serde_json::Value;
+use serde_json::ser::{Formatter, Serializer};
 
 /// `\s` and `String.prototype.trim` whitespace in JavaScript (differs from Unicode White_Space).
 pub const JS_WS: &str = r"[\t\n\x0B\x0C\r \u{A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
@@ -101,11 +101,7 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
 /// `Math.round`: nearest integer, ties toward positive infinity.
 pub fn round(x: f64) -> f64 {
     let f = x.floor();
-    if x - f >= 0.5 {
-        f + 1.0
-    } else {
-        f
-    }
+    if x - f >= 0.5 { f + 1.0 } else { f }
 }
 
 /// `String(v)`.
@@ -131,10 +127,10 @@ pub fn parse_float(s: &str) -> f64 {
     let t = s.trim_start_matches(is_js_ws);
     let Some(m) = re.find(t) else { return f64::NAN };
     let m = m.as_str();
-    if let Some(rest) = m.strip_prefix('-') {
-        if rest == "Infinity" {
-            return f64::NEG_INFINITY;
-        }
+    if let Some(rest) = m.strip_prefix('-')
+        && rest == "Infinity"
+    {
+        return f64::NEG_INFINITY;
     }
     if m.trim_start_matches('+') == "Infinity" {
         return f64::INFINITY;
@@ -168,11 +164,7 @@ fn string_to_number(s: &str) -> f64 {
     let p = parse_float(t);
     let body = t.trim_start_matches(['+', '-']);
     let valid = body == "Infinity" || (body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) && t.parse::<f64>().is_ok());
-    if valid {
-        p
-    } else {
-        f64::NAN
-    }
+    if valid { p } else { f64::NAN }
 }
 
 /// The original's `num(v, d)` helper.
@@ -182,11 +174,7 @@ pub fn num_or(v: &Value, d: f64) -> f64 {
         Value::Null => f64::NAN,
         other => parse_float(&to_string(other)),
     };
-    if n.is_finite() {
-        n
-    } else {
-        d
-    }
+    if n.is_finite() { n } else { d }
 }
 
 pub fn num(v: &Value) -> f64 {
@@ -195,11 +183,7 @@ pub fn num(v: &Value) -> f64 {
 
 /// The original's `str(v, d)` helper.
 pub fn str_or(v: &Value, d: &str) -> String {
-    if v.is_null() {
-        d.to_string()
-    } else {
-        to_string(v)
-    }
+    if v.is_null() { d.to_string() } else { to_string(v) }
 }
 
 pub fn str_of(v: &Value) -> String {

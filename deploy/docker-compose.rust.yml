@@ -1,0 +1,44 @@
+# The Rust server, scaled out behind a load balancer. From the repo root, with STREAM_KEY_SECRET in .env:
+#   docker compose --env-file .env -f deploy/docker-compose.rust.yml up -d --build --scale app=3
+services:
+  lb:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["8787:8787"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    depends_on: [app]
+
+  app:
+    build: { context: .., dockerfile: rust/Dockerfile }
+    restart: unless-stopped
+    env_file: ../.env
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://cric:cric@postgres:5432/cricstudio
+      # every server must have the same one
+      STREAM_KEY_SECRET: ${STREAM_KEY_SECRET:?set STREAM_KEY_SECRET in .env}
+    # shared by all servers, so an uploaded track plays from any of them
+    volumes: ["appdata:/data"]
+    depends_on: [redis, postgres]
+    stop_grace_period: 15s
+    shm_size: "1gb"
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 4g }
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_USER: cric, POSTGRES_PASSWORD: cric, POSTGRES_DB: cricstudio }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+
+volumes:
+  appdata:
+  pgdata:

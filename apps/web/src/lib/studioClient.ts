@@ -145,7 +145,9 @@ export class StudioClient {
 
   constructor(readonly opts: ClientOptions) {
     const base = opts.apiBase ?? API_BASE;
-    this.socket = base ? io(base, { transports: ['websocket'], autoConnect: false }) : io({ transports: ['websocket'], autoConnect: false });
+    // the studio id lets a multi-server deployment route this socket to the server running the studio
+    const socketOpts = { transports: ['websocket'], autoConnect: false, query: { studio: opts.studioId } };
+    this.socket = base ? io(base, socketOpts) : io(socketOpts);
     const isProgram = opts.role === 'program';
     this.audio = new AudioEngine({
       program: opts.role !== 'guest',
@@ -390,6 +392,8 @@ export class StudioClient {
       this.joined = false;
       this.notify();
     });
+    // another server took this studio over; a server-side disconnect does not reconnect by itself
+    s.on('studio:moved', () => s.once('disconnect', () => setTimeout(() => s.connect(), 500)));
     s.on('producer:start', () => this.startProducing());
     s.on('producer:stop', () => this.stopProducing());
     s.on('commentary:say', (line: CommentaryLine) => this.enqueueSpeech(line));

@@ -3,6 +3,7 @@ name = "cricstudio-engine"
 description = "Cricket data engine for CricStudio: ESPN normalisation, event detection, demo replay"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -12,5 +13,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-base64 = "0.22"
-sha2 = "0.10"
+base64 = "0.23"
+sha2 = "0.11"

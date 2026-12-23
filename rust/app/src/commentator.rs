@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use cricstudio_engine::facts::minutes_to_start;
 use cricstudio_engine::js::{self, now_ms, num_str as n, to_fixed};
 use cricstudio_engine::{CricketEvent, Innings, MatchDetail, TeamInfo};
-use rand::seq::SliceRandom;
-use rand::Rng;
+use rand::RngExt;
+use rand::seq::{IndexedRandom, SliceRandom};
 use regex::Regex;
 
 const FOUR: &[&str] = &[
@@ -90,7 +90,7 @@ pub struct Ctx<'a> {
 }
 
 fn pick<'a>(items: &[&'a str]) -> &'a str {
-    items.choose(&mut rand::thread_rng()).copied().unwrap_or("")
+    items.choose(&mut rand::rng()).copied().unwrap_or("")
 }
 
 fn sides(d: &MatchDetail) -> (String, String) {
@@ -122,7 +122,7 @@ fn captain_of(t: Option<&TeamInfo>) -> Option<String> {
 
 fn player_of(t: Option<&TeamInfo>) -> Option<String> {
     let pool: Vec<&str> = t?.squad.iter().filter(|p| !p.captain).map(|p| p.name.as_str()).collect();
-    pool[..pool.len().min(7)].choose(&mut rand::thread_rng()).map(|s| (*s).to_string())
+    pool[..pool.len().min(7)].choose(&mut rand::rng()).map(|s| (*s).to_string())
 }
 
 fn in_minutes(m: f64) -> String {
@@ -445,7 +445,7 @@ impl Commentator {
             "SIX" => (SIX, 3),
             "WICKET" => (WICKET, 5),
             "OVER_END" => {
-                if now_ms() - self.last_spoke < 12_000.0 || rand::thread_rng().gen::<f64>() < 0.35 {
+                if now_ms() - self.last_spoke < 12_000.0 || rand::rng().random::<f64>() < 0.35 {
                     return None;
                 }
                 (OVER_END, 1)
@@ -467,7 +467,7 @@ impl Commentator {
         if !cx.enabled {
             return None;
         }
-        let gap = cx.chatter_seconds * 1000.0 * (0.8 + rand::thread_rng().gen::<f64>() * 0.4);
+        let gap = cx.chatter_seconds * 1000.0 * (0.8 + rand::rng().random::<f64>() * 0.4);
         if now_ms() - self.last_spoke < gap {
             return None;
         }
@@ -478,7 +478,7 @@ impl Commentator {
             _ => LIVE_MATCH,
         };
         let mut order: Vec<usize> = (0..count).collect();
-        order.shuffle(&mut rand::thread_rng());
+        order.shuffle(&mut rand::rng());
         for i in order {
             let line = match d.state.as_str() {
                 "pre" => pre_match(i, d, cx.poll, cx.countdown_to),

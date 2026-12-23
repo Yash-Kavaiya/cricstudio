@@ -244,11 +244,11 @@ fn batting_from_balls(ib: &[&Ball]) -> Vec<BatterLine> {
                 }
             }
         }
-        if let (true, Some(out)) = (b.is_wicket, &b.batsman) {
-            if let Some(i) = index.get(&out.id) {
-                lines[*i].not_out = false;
-                lines[*i].dismissal = clean_dismissal(b.dismissal_text.as_deref().unwrap_or("out"));
-            }
+        if let (true, Some(out)) = (b.is_wicket, &b.batsman)
+            && let Some(i) = index.get(&out.id)
+        {
+            lines[*i].not_out = false;
+            lines[*i].dismissal = clean_dismissal(b.dismissal_text.as_deref().unwrap_or("out"));
         }
     }
     lines.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));

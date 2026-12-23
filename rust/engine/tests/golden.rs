@@ -9,7 +9,7 @@ use base64::Engine;
 use cricstudio_engine::js::stringify;
 use cricstudio_engine::*;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 fn root() -> PathBuf {
@@ -55,7 +55,7 @@ impl Golden {
 
     fn check<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) {
         let s = stringify(value).expect("serialise");
-        let sha = format!("{:x}", Sha256::digest(s.as_bytes()));
+        let sha = Sha256::digest(s.as_bytes()).iter().fold(String::new(), |out, b| out + &format!("{b:02x}"));
         self.seen += 1;
         if self.manifest.get(name) != Some(&sha) {
             self.failed.push(name.to_string());

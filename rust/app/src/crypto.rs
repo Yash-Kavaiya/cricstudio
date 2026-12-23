@@ -5,17 +5,19 @@ use std::fs;
 use std::path::Path;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use anyhow::{anyhow, Context};
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use aes_gcm::{Aes256Gcm, Nonce};
+use anyhow::{Context, anyhow};
 use base64::Engine;
-use rand::RngCore;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 #[derive(Clone)]
 pub struct Crypto {
     cipher: Aes256Gcm,
+    /// Shared by servers with the same STREAM_KEY_SECRET; proves a forwarded request is ours.
+    pub cluster_token: String,
 }
 
 impl Crypto {
@@ -26,21 +28,22 @@ impl Crypto {
             secret.to_string()
         };
         // Node's scryptSync defaults: N=16384, r=8, p=1
-        let params = scrypt::Params::new(14, 8, 1, 32).map_err(|e| anyhow!("scrypt params: {e}"))?;
+        let params = scrypt::Params::new(14, 8, 1).map_err(|e| anyhow!("scrypt params: {e}"))?;
         let mut key = [0u8; 32];
         scrypt::scrypt(secret.as_bytes(), b"cricstudio-stream-keys", &params, &mut key).map_err(|e| anyhow!("scrypt: {e}"))?;
         Ok(Self {
-            cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key)),
+            cipher: Aes256Gcm::new(&key.into()),
+            cluster_token: hex(&Sha256::new().chain_update(b"cricstudio-cluster").chain_update(key).finalize()),
         })
     }
 
     pub fn encrypt(&self, plain: &str) -> anyhow::Result<String> {
         let mut iv = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut iv);
+        rand::rng().fill_bytes(&mut iv);
         let sealed = self
             .cipher
             .encrypt(
-                Nonce::from_slice(&iv),
+                &Nonce::from(iv),
                 Payload {
                     msg: plain.as_bytes(),
                     aad: b"",
@@ -62,12 +65,17 @@ impl Crypto {
         }
         let mut sealed = buf[28..].to_vec();
         sealed.extend_from_slice(&buf[12..28]);
+        let iv: [u8; 12] = buf[..12].try_into()?;
         let plain = self
             .cipher
-            .decrypt(Nonce::from_slice(&buf[..12]), Payload { msg: &sealed, aad: b"" })
+            .decrypt(&Nonce::from(iv), Payload { msg: &sealed, aad: b"" })
             .map_err(|_| anyhow!("Unsupported state or unable to authenticate data"))?;
         Ok(String::from_utf8(plain)?)
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn load_or_create_secret(data_dir: &Path) -> anyhow::Result<String> {
@@ -76,8 +84,8 @@ fn load_or_create_secret(data_dir: &Path) -> anyhow::Result<String> {
         return Ok(fs::read_to_string(&f)?.trim().to_string());
     }
     let mut raw = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw);
-    let secret: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    rand::rng().fill_bytes(&mut raw);
+    let secret = hex(&raw);
     fs::write(&f, &secret)?;
     restrict(&f);
     Ok(secret)
@@ -94,18 +102,18 @@ fn restrict(_: &Path) {}
 
 pub fn new_token() -> String {
     let mut b = [0u8; 18];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     URL_SAFE_NO_PAD.encode(b)
 }
 
 pub fn new_id() -> String {
     let mut b = [0u8; 6];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::rng().fill_bytes(&mut b);
     URL_SAFE_NO_PAD.encode(b).replace(['-', '_'], "x").to_lowercase()
 }
 
 pub fn hash_token(t: &str) -> String {
-    Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    hex(&Sha256::digest(t.as_bytes()))
 }
 
 pub fn token_matches(token: &str, hash: &str) -> bool {

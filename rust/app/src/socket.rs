@@ -4,19 +4,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use cricstudio_engine::CricketEvent;
 use cricstudio_engine::bubbles::{apply_bubble_patch, can_edit_bubble, sanitize_bubble_fields};
 use cricstudio_engine::js::{self, now_ms, to_number};
-use cricstudio_engine::CricketEvent;
-use rand::Rng;
-use serde_json::{json, Value};
+use rand::RngExt;
+use serde_json::{Value, json};
 use socketioxide::extract::{AckSender, Data, SocketRef};
 
 use crate::automation::pick_transition;
 use crate::catalog;
 use crate::crypto::token_matches;
 use crate::room::{Room, Studios};
-use crate::speech::{slice_last_units, slice_units, CLOUD_STT};
-use crate::state::{spread, Participant};
+use crate::speech::{CLOUD_STT, slice_last_units, slice_units};
+use crate::state::{Participant, spread};
 
 const MAX_GUESTS: usize = 4;
 
@@ -102,11 +102,7 @@ fn reply(ack: AckSender, v: Value) {
 
 fn clamp_num(v: Option<&Value>, lo: f64, hi: f64, d: f64) -> f64 {
     let n = to_number(v);
-    if n.is_finite() {
-        n.min(hi).max(lo)
-    } else {
-        d
-    }
+    if n.is_finite() { n.min(hi).max(lo) } else { d }
 }
 
 fn sanitize_autopilot(cur: &Value, p: &Value) -> Value {
@@ -276,7 +272,7 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
     let studio_id = req["studioId"].as_str().unwrap_or("").to_string();
     let token = req["token"].as_str().unwrap_or("").to_string();
     let role = req["role"].as_str().unwrap_or("").to_string();
-    let r = match c.studios.load(&studio_id) {
+    let r = match c.studios.load(&studio_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return reply(ack, json!({ "ok": false, "error": "Studio not found" })),
         Err(e) => return reply(ack, json!({ "ok": false, "error": e.to_string() })),
@@ -322,7 +318,7 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
         let (room, sid) = (r.clone(), c.sid.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            room.resume_host_stream(&sid);
+            room.resume_host_stream(&sid).await;
         });
     }
     let name = req["name"]
@@ -351,7 +347,7 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
     let (state, media, latest, chat) = {
         let mut g = r.lock();
         g.state.participants.push(p);
-        g.state.live.mode = "mesh".into();
+        g.state.live.mode = if r.svc.livekit.is_some() { "livekit" } else { "mesh" }.into();
         g.automation.refresh_playlist();
         r.commit(&mut g);
         let from = g.chat.len().saturating_sub(50);
@@ -406,7 +402,7 @@ fn on_disconnect(c: &Conn, s: &SocketRef) {
     let (studios, id) = (c.studios.clone(), r.id.clone());
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        studios.maybe_unload(&id);
+        studios.maybe_unload(&id).await;
     });
 }
 
@@ -605,11 +601,12 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
     host_on!(s, c, "studio:kick", |r, v, conn, _sock| {
         let id = v["participantId"].as_str().unwrap_or("");
         let in_room = r.lock().state.participants.iter().any(|p| p.id == id);
-        if in_room && id != conn.sid {
-            if let Some(target) = id.parse().ok().and_then(|sid| r.svc.io.get_socket(sid)) {
-                let _ = target.emit("studio:kicked", &());
-                let _ = target.disconnect();
-            }
+        if in_room
+            && id != conn.sid
+            && let Some(target) = id.parse().ok().and_then(|sid| r.svc.io.get_socket(sid))
+        {
+            let _ = target.emit("studio:kicked", &());
+            let _ = target.disconnect();
         }
         Ok(json!({ "ok": true }))
     });
@@ -724,7 +721,7 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
                     )
                 };
                 let ts = now_ms();
-                let tag: u32 = rand::thread_rng().gen_range(0..1_679_616);
+                let tag: u32 = rand::rng().random_range(0..1_679_616);
                 let msg = json!({ "id": format!("{}-{tag:x}", js::num_str(ts)), "from": from, "role": role, "text": slice_units(text, 500), "ts": ts });
                 {
                     let mut g = r.lock();
@@ -859,19 +856,37 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
     {
         let conn = c.clone();
         s.on("livekit:token", move |ack: AckSender| {
-            let _ = &conn;
-            async move { reply(ack, json!({ "ok": false, "error": "LiveKit disabled" })) }
+            let conn = conn.clone();
+            async move {
+                let room = conn.room();
+                let Some((r, lk)) = room.as_ref().and_then(|r| Some((r, r.svc.livekit.as_ref()?))) else {
+                    return reply(ack, json!({ "ok": false, "error": "LiveKit disabled" }));
+                };
+                let can_publish = conn.d().role.as_deref() != Some("program");
+                reply(
+                    ack,
+                    match lk.token(&r.id, &conn.sid, &conn.display_name(), can_publish) {
+                        Ok(token) => json!({ "ok": true, "token": token, "url": lk.url }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    },
+                );
+            }
         });
     }
 
     /* ---------------- going live ---------------- */
 
     host_on!(s, c, "stream:start", |r, opts, _c, _s| {
-        let broadcaster = if opts["broadcaster"].as_str() == Some("cloud") { "cloud" } else { "host" };
-        Ok(match r.start_live(broadcaster) {
-            Ok(()) => json!({ "ok": true, "mode": "mesh", "broadcaster": broadcaster }),
-            Err(e) => json!({ "ok": false, "error": e, "mode": "mesh", "broadcaster": broadcaster }),
-        })
+        if let Some(lk) = &r.svc.livekit {
+            let token = opts["programToken"].as_str().unwrap_or("");
+            r.start_livekit(lk, token).await.map(|()| json!({ "ok": true, "mode": "livekit" }))
+        } else {
+            let broadcaster = if opts["broadcaster"].as_str() == Some("cloud") { "cloud" } else { "host" };
+            Ok(match r.start_live(broadcaster).await {
+                Ok(()) => json!({ "ok": true, "mode": "mesh", "broadcaster": broadcaster }),
+                Err(e) => json!({ "ok": false, "error": e, "mode": "mesh", "broadcaster": broadcaster }),
+            })
+        }
     });
 
     {
@@ -911,10 +926,10 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
         s.on("producer:heartbeat", move |Data(h): Data<Value>| {
             (|| {
                 let Some(r) = conn.room() else { return };
-                if conn.d().producer {
-                    if let Some(cloud) = &r.lock().cloud {
-                        cloud.heartbeat(js::num(&h["fps"]), js::num(&h["heapMb"]));
-                    }
+                if conn.d().producer
+                    && let Some(cloud) = &r.lock().cloud
+                {
+                    cloud.heartbeat(js::num(&h["fps"]), js::num(&h["heapMb"]));
                 }
             })();
             std::future::ready(())
@@ -922,8 +937,14 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
     }
 
     host_on!(s, c, "stream:stop", |r, _opts, _c, _s| {
-        r.stop_live();
-        Ok(json!({ "ok": true }))
+        let ended = match &r.svc.livekit {
+            Some(lk) => r.stop_livekit(lk).await,
+            None => Ok(()),
+        };
+        if ended.is_ok() {
+            r.stop_live().await;
+        }
+        ended.map(|()| json!({ "ok": true }))
     });
 }
 

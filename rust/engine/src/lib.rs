@@ -10,7 +10,7 @@ pub mod media;
 pub mod normalize;
 pub mod types;
 
-pub use demo::{DemoReplay, DEMO_KEY};
+pub use demo::{DEMO_KEY, DemoReplay};
 pub use detect::EventDetector;
 pub use normalize::{
     ball_label, balls_to_overs, build_match_detail, build_over_summaries, clean_dismissal, decode_entities, normalize_balls, normalize_scorepanel,

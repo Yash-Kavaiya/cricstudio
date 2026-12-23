@@ -213,6 +213,7 @@ There is one poller per match no matter how many studios watch it.
     - Redis pub/sub for match updates;
     - a Redis lock so only one node polls ESPN per match.
   - Route a studio's sockets to the same node (sticky by `/studio/:id`, or by cookie), since live studio state is in memory.
+- **Rust server.** [rust/](rust/README.md) runs the same app as one native binary, with failover between servers.
 - **Postgres** (`DATABASE_URL`) for studios and encrypted stream keys. SQLite is the zero-config default.
 - **Encoders.** Each live studio is one FFmpeg process (~1 vCPU at 1080p30 `veryfast`). Scale nodes by concurrent live shows, or move compositing and encoding to LiveKit egress workers, which scale independently.
 - **TURN.** Set `TURN_URL` etc. for guests on strict NATs.

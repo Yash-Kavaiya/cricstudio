@@ -4,7 +4,8 @@ members = ["engine", "app"]
 
 [workspace.package]
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.94"
 license = "MIT"
 
 [workspace.dependencies]
@@ -14,6 +15,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 strip = true

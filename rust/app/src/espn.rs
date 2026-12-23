@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use cricstudio_engine::js::now_ms;
-use cricstudio_engine::{normalize_balls, Ball, MatchDetail, MatchListItem};
+use cricstudio_engine::{Ball, MatchDetail, MatchListItem, normalize_balls};
 use futures_util::future::{join_all, try_join_all};
 use regex::Regex;
 use serde_json::Value;
@@ -60,11 +60,7 @@ impl EspnClient {
 
 fn page_count(v: &Value, fallback: u32) -> u32 {
     let n = cricstudio_engine::js::to_number(v["commentary"].get("pageCount"));
-    if n.is_finite() && n >= 1.0 {
-        n as u32
-    } else {
-        fallback
-    }
+    if n.is_finite() && n >= 1.0 { n as u32 } else { fallback }
 }
 
 /// Mirrors ESPN's paginated play-by-play; a live match costs about one request per tick.
@@ -157,10 +153,10 @@ async fn logo_ok(http: &reqwest::Client, url: &str) -> bool {
         return true;
     }
     let now = now_ms();
-    if let Some((ok, at)) = LOGOS.lock().ok().and_then(|c| c.get(url).copied()) {
-        if now - at < if ok { TTL_OK } else { TTL_BAD } {
-            return ok;
-        }
+    if let Some((ok, at)) = LOGOS.lock().ok().and_then(|c| c.get(url).copied())
+        && now - at < if ok { TTL_OK } else { TTL_BAD }
+    {
+        return ok;
     }
     // a network hiccup must not hide a logo we could not check
     let ok = match http.head(url).timeout(Duration::from_millis(2500)).send().await {
