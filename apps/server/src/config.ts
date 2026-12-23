@@ -23,6 +23,8 @@ const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v
 export const config = {
   port: int(env.PORT, 8787),
   host: env.HOST ?? '0.0.0.0',
+  /** IPs/CIDRs of the reverse proxy in front, comma separated. Without it every visitor shares the proxy's IP and its rate limits. */
+  trustProxy: env.TRUST_PROXY ?? '',
   publicUrl: env.PUBLIC_URL ?? `http://localhost:${int(env.WEB_PORT, 5180)}`,
   dataDir: resolve(REPO_ROOT, env.DATA_DIR ?? 'data'),
   webDist: resolve(REPO_ROOT, 'apps', 'web', 'dist'),
@@ -64,6 +66,8 @@ export const config = {
   /** failover: if the host's browser drops while live, hand the show to the cloud producer after N ms */
   hostFailoverMs: int(env.HOST_FAILOVER_MS, 8000),
   ttsVoice: env.TTS_VOICE ?? 'en-IN-PrabhatNeural',
+  /** highlight clips older than this are deleted */
+  clipKeepDays: int(env.CLIP_KEEP_DAYS, 30),
   /** per-process secret the cloud producer uses to join studios (never leaves the server) */
   workerSecret: randomBytes(24).toString('base64url'),
 };

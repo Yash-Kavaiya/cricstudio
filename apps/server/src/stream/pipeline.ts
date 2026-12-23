@@ -128,6 +128,10 @@ export class LivePipeline extends EventEmitter {
   private startedAt = 0;
   private lastIngest = 0;
   private lastOutput = 0;
+  /** when the current encoder last had a reason to be silent (just started, or input just resumed) */
+  private outputClock = 0;
+  private encoderBackoff = 800;
+  private encoderTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
   private encTail: string[] = [];
   private encoderRestarts = 0;
@@ -181,11 +185,14 @@ export class LivePipeline extends EventEmitter {
     const offset = this.startedAt ? (Date.now() - this.startedAt) / 1000 : 0;
     const proc = spawn(config.ffmpegPath, encoderArgs(offset, config, this.videoCopy && config.encoderMode !== 'x264'), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.encoder = proc;
+    this.outputClock = Date.now();
+    this.emit('programReset'); // a new encoder starts a new stream
     this.encBytes = 0;
     this.awaitingHeader = true;
     proc.stdin.on('error', () => undefined);
     proc.stdout.on('data', (buf: Buffer) => {
       this.lastOutput = Date.now();
+      if (this.encoder === proc) this.emit('program', buf);
       for (const r of this.relays) {
         const p = r.proc;
         if (!p || p.stdin.destroyed) continue;
@@ -212,7 +219,7 @@ export class LivePipeline extends EventEmitter {
           this.status.fps = Number(m[2]);
           const sp = SPEED_RE.exec(l);
           this.status.speed = sp ? Number(sp[1]) : undefined;
-          if (this.status.state === 'starting' || this.status.state === 'reconnecting') {
+          if (this.status.state !== 'live') {
             this.status.state = 'live';
             this.status.error = undefined; // recovered
             this.status.startedAt ??= Date.now();
@@ -221,14 +228,35 @@ export class LivePipeline extends EventEmitter {
         }
       }
     });
+    const startedAt = Date.now();
+    let ended = false;
+    const retry = () => {
+      // a healthy run resets the backoff; a crash loop slows down instead of burning a CPU core
+      if (Date.now() - startedAt > 30_000) this.encoderBackoff = 800;
+      const wait = this.encoderBackoff;
+      this.encoderBackoff = Math.min(wait * 2, 10_000);
+      if (this.encoderTimer) clearTimeout(this.encoderTimer);
+      this.encoderTimer = setTimeout(() => {
+        if (this.stopped || this.encoder) return;
+        this.spawnEncoder();
+        this.emit('needRestart'); // producer must send a fresh WebM header
+      }, wait);
+    };
     proc.on('error', (e) => {
+      // could not be spawned (missing binary, or out of processes/handles): 'exit' never fires, so retry here
+      if (ended || proc.pid !== undefined || this.encoder !== proc) return;
+      ended = true;
+      this.encoder = null;
+      if (this.stopped) return;
       this.status.error = `ffmpeg failed to start: ${e.message}`;
       this.status.state = 'error';
       this.emitStatus();
+      retry();
     });
     proc.on('exit', (code, signal) => {
       if (this.encoder === proc) this.encoder = null;
-      if (this.stopped) return;
+      if (this.stopped || ended) return;
+      ended = true;
       this.encoderRestarts++;
       this.status.reconnects = this.encoderRestarts;
       this.status.state = 'reconnecting';
@@ -240,11 +268,7 @@ export class LivePipeline extends EventEmitter {
       const err = this.encTail.filter((l) => /error|invalid|fail/i.test(l)).slice(-1);
       this.status.error = `${why}${err.length ? `. ${err[0]}` : ''}`.slice(0, 300);
       this.emitStatus();
-      setTimeout(() => {
-        if (this.stopped || this.encoder) return;
-        this.spawnEncoder();
-        this.emit('needRestart'); // producer must send a fresh WebM header
-      }, 800);
+      retry();
     });
   }
 
@@ -272,7 +296,9 @@ export class LivePipeline extends EventEmitter {
 
   write(chunk: Buffer) {
     if (this.stopped) return;
-    this.lastIngest = Date.now();
+    const now = Date.now();
+    if (now - this.lastIngest > 3000) this.outputClock = now; // input was paused, so was the output
+    this.lastIngest = now;
     this.bytesIn += chunk.length;
     const e = this.encoder;
     if (!e || e.stdin.destroyed) return;
@@ -316,8 +342,10 @@ export class LivePipeline extends EventEmitter {
         }
       }
     });
-    proc.on('error', () => undefined);
-    proc.on('exit', () => {
+    let ended = false;
+    const onEnd = () => {
+      if (ended) return;
+      ended = true;
       if (r.proc === proc) r.proc = null;
       if (this.stopped) return;
       // healthy for a minute → reset backoff
@@ -330,7 +358,13 @@ export class LivePipeline extends EventEmitter {
       const wait = r.backoff;
       r.backoff = Math.min(r.backoff * 2, 30_000);
       r.timer = setTimeout(() => this.spawnRelay(r), wait);
+    };
+    proc.on('error', (e) => {
+      if (proc.pid !== undefined) return; // running process: 'exit' will follow
+      r.tail.push(`ffmpeg failed to start: ${e.message}`);
+      onEnd();
     });
+    proc.on('exit', onEnd);
     this.emitStatus();
   }
 
@@ -349,8 +383,9 @@ export class LivePipeline extends EventEmitter {
       this.emitStatus();
       this.emit('ingestStalled');
     }
-    // encoder alive but silent for a long time → restart it
-    if (this.encoder && now - this.lastIngest < 3000 && this.lastOutput && now - this.lastOutput > 15_000) {
+    // Encoder fed but silent for a long time → restart it. Counted from its own start: the previous
+    // encoder's last output is already old, and would get every replacement killed within 2 s.
+    if (this.encoder && now - this.lastIngest < 3000 && this.lastOutput && now - Math.max(this.lastOutput, this.outputClock) > 15_000) {
       this.encoder.kill('SIGKILL');
     }
     this.emitStatus(false);
@@ -370,6 +405,7 @@ export class LivePipeline extends EventEmitter {
     if (this.stopped) return;
     this.stopped = true;
     if (this.watchdog) clearInterval(this.watchdog);
+    if (this.encoderTimer) clearTimeout(this.encoderTimer);
     this.status.state = 'idle';
     this.status.startedAt = undefined;
     const enc = this.encoder;

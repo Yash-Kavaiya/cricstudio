@@ -38,6 +38,10 @@ import { AutomationPanel } from '../components/panels/AutomationPanel';
 import { BrandPanel } from '../components/panels/BrandPanel';
 import { ChatPanel } from '../components/panels/ChatPanel';
 import { DestinationsPanel, PlatformAvatar, useDestinations } from '../components/panels/DestinationsPanel';
+import { AudiencePanel } from '../components/panels/AudiencePanel';
+import { ReplayPanel } from '../components/panels/ReplayPanel';
+import { TeamBox } from '../components/TeamBox';
+import { account } from '../lib/account';
 import { MatchPanel } from '../components/panels/MatchPanel';
 import { api } from '../lib/api';
 import { prefs, studioStore } from '../lib/storage';
@@ -89,23 +93,36 @@ const TABS = [
   { key: 'audio', icon: 'music_note', label: 'Audio' },
   { key: 'stream', icon: 'cell_tower', label: 'Stream' },
   { key: 'brand', icon: 'palette', label: 'Brand' },
-  { key: 'chat', icon: 'chat', label: 'Chat' },
+  { key: 'replay', icon: 'replay', label: 'Replay' },
+  { key: 'viewers', icon: 'forum', label: 'Viewers' },
+  { key: 'chat', icon: 'chat', label: 'Backstage' },
 ] as const;
 
 export function Studio() {
   const { id = '' } = useParams();
+  // signed in: the account has the current keys, also for studios created on another device
+  const [ready, setReady] = useState(!account.get());
+  useEffect(() => {
+    if (!ready) void account.sync().catch(() => undefined).finally(() => setReady(true));
+  }, [ready]);
   const saved = studioStore.get(id);
   const nav = useNavigate();
   const [client, setClient] = useState<StudioClient | null>(null);
 
   useEffect(() => () => client?.dispose(), [client]);
 
+  if (!ready)
+    return (
+      <Stack alignItems="center" justifyContent="center" sx={{ height: '100%' }}>
+        <CircularProgress />
+      </Stack>
+    );
   if (!saved) {
     return (
       <Stack alignItems="center" justifyContent="center" sx={{ height: '100%', p: 3 }} spacing={2}>
         <Logo />
         <Alert severity="warning" sx={{ maxWidth: 520 }}>
-          This browser doesn't hold the host key for studio <b>{id}</b>. Open it from the browser that created it, or create a new studio.
+          This browser doesn't hold the host key for studio <b>{id}</b>. Open it from the browser that created it, or sign in on the dashboard if it is in your account.
         </Alert>
         <Button variant="contained" onClick={() => nav('/')}>
           Go to dashboard
@@ -293,12 +310,12 @@ function StudioRoom({ client: c, hostToken, programToken, onLeave }: { client: S
         </Box>
 
         <Box sx={{ display: { xs: 'none', lg: 'flex' }, flexDirection: 'column', minHeight: 0, bgcolor: 'background.paper', borderRadius: 2, border: 1, borderColor: 'divider' }}>
-          <Tabs value={tab} onChange={(_, v) => setTab(v)} variant="fullWidth" sx={{ borderBottom: 1, borderColor: 'divider', px: 0.5 }}>
+          <Tabs value={tab} onChange={(_, v) => setTab(v)} TabIndicatorProps={{ sx: { display: 'none' } }} sx={{ flexShrink: 0, p: 0.5, borderBottom: 1, borderColor: 'divider', '& .MuiTabs-flexContainer': { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)' }, '& .Mui-selected': { bgcolor: 'action.selected', borderRadius: 1 } }}>
             {TABS.map((t) => (
               <Tab
                 key={t.key}
                 value={t.key}
-                sx={{ minWidth: 0, px: 0.5 }}
+                sx={{ minWidth: 0, px: 1 }}
                 icon={
                   <Badge color="primary" variant="dot" invisible={!(t.key === 'auto' && client.suggestions.length)}>
                     <Icon name={t.icon} />
@@ -309,18 +326,20 @@ function StudioRoom({ client: c, hostToken, programToken, onLeave }: { client: S
             ))}
           </Tabs>
           <Box sx={{ p: 2, overflow: 'auto', flex: 1 }}>
-            {tab === 'match' && <MatchPanel client={client} />}
+            {tab === 'match' && <MatchPanel client={client} hostToken={hostToken} />}
             {tab === 'pilot' && <AutopilotPanel client={client} hostToken={hostToken} hasDestinations={dests.list.some((d) => d.enabled)} onGoCloud={() => void guards(client.goLive('cloud'))} />}
             {tab === 'auto' && <AutomationPanel client={client} />}
             {tab === 'audio' && <AudioPanel client={client} hostToken={hostToken} />}
             {tab === 'stream' && <DestinationsPanel client={client} hostToken={hostToken} dests={dests} />}
             {tab === 'brand' && <BrandPanel client={client} hostToken={hostToken} />}
+            {tab === 'replay' && <ReplayPanel client={client} />}
+            {tab === 'viewers' && <AudiencePanel client={client} />}
             {tab === 'chat' && <ChatPanel client={client} />}
           </Box>
         </Box>
       </Box>
 
-      <InviteDialog open={inviteOpen} onClose={() => setInviteOpen(false)} studioId={st.id} hostToken={hostToken} programToken={programToken} guests={guests.length} />
+      <InviteDialog open={inviteOpen} onClose={() => setInviteOpen(false)} studioId={st.id} hostToken={hostToken} programToken={programToken} guests={guests.length} onLeft={onLeave} />
       <GoLiveDialog
         open={liveOpen}
         onClose={() => setLiveOpen(false)}
@@ -340,7 +359,7 @@ function StudioRoom({ client: c, hostToken, programToken, onLeave }: { client: S
   );
 }
 
-function InviteDialog({ open, onClose, studioId, hostToken, programToken, guests }: { open: boolean; onClose: () => void; studioId: string; hostToken: string; programToken: string; guests: number }) {
+function InviteDialog({ open, onClose, studioId, hostToken, programToken, guests, onLeft }: { open: boolean; onClose: () => void; studioId: string; hostToken: string; programToken: string; guests: number; onLeft: () => void }) {
   const [link, setLink] = useState('');
   const [copied, setCopied] = useState<string | null>(null);
   useEffect(() => {
@@ -373,6 +392,7 @@ function InviteDialog({ open, onClose, studioId, hostToken, programToken, guests
               {copied === 'program' ? 'Copied' : 'Copy'}
             </Button>
           </Stack>
+          <TeamBox studioId={studioId} onLeft={onLeft} />
         </Stack>
       </DialogContent>
       <DialogActions sx={{ p: 2 }}>

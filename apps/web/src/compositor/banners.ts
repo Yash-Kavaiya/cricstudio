@@ -1,5 +1,7 @@
 // Lower banners the host puts on air: rotating sponsor lines, or the selected match's full
 // quick score. Drawn with the active design theme (cards, fonts, colours), not the dark chrome.
+import { sponsorIndex, SPONSOR_MS } from '@cricstudio/shared';
+import { wrapLines } from './scenes';
 import { COL, W, ballChip, card, clamp, easeOut, fmtOvers, hexA, measure, rr, teamBadge, text, type RenderCtx } from './draw';
 
 const Y = 884;
@@ -39,10 +41,9 @@ export function sponsorBanner(rc: RenderCtx) {
   rr(ctx, X + 26, y + 30, 8, BH - 60, 4);
   ctx.fill();
   // one line every 6 s with a short cross-fade + rise
-  const per = 6000;
-  const t = Date.now() - b.since;
-  const i = Math.floor(t / per) % lines.length;
-  const local = (t % per) / per;
+  const t = Math.max(0, Date.now() - b.since);
+  const i = sponsorIndex(b.since, b.since + t, lines.length); // the server counts airtime with the same function
+  const local = (t % SPONSOR_MS) / SPONSOR_MS;
   const fade = lines.length > 1 ? Math.min(clamp(local / 0.08), clamp((1 - local) / 0.08)) : 1;
   ctx.save();
   ctx.globalAlpha *= fade;
@@ -56,6 +57,27 @@ export function sponsorBanner(rc: RenderCtx) {
       ctx.fillStyle = k === i ? rc.accent : hexA(COL.ink, 0.25);
       ctx.fill();
     });
+  ctx.restore();
+}
+
+let shown = { id: '', at: 0 };
+
+/** A viewer's comment picked by the host. */
+export function commentBanner(rc: RenderCtx) {
+  const { ctx, state } = rc;
+  const m = state.featured;
+  if (!m) return;
+  if (shown.id !== m.id) shown = { id: m.id, at: Date.now() };
+  const p = enterP(shown.at);
+  const y = Y + (1 - p) * 160;
+  ctx.save();
+  ctx.globalAlpha *= clamp(p * 1.5);
+  card(ctx, X, y, BW, BH, { fill: COL.cardSolid, r: 26 });
+  tab(rc, m.platform === 'youtube' ? 'YOUTUBE COMMENT' : 'TWITCH COMMENT', y);
+  text(ctx, m.author, X + 40, y + 42, { size: 26, weight: 800, color: rc.accent, max: BW - 80 });
+  const lines = wrapLines(ctx, m.text, BW - 80, 30, 2);
+  if (lines.length > 1) lines.forEach((l, i) => text(ctx, l, X + 40, y + 74 + i * 29, { size: 25, weight: 600, max: BW - 80 }));
+  else text(ctx, m.text, X + 40, y + 90, { size: 34, weight: 600, max: BW - 80 });
   ctx.restore();
 }
 
@@ -129,6 +151,7 @@ export function quickScoreBanner(rc: RenderCtx) {
 
 export function bannerActive(rc: RenderCtx) {
   const b = rc.state.banner;
+  if (rc.state.featured) return true;
   if (!b) return false;
   return b.kind === 'sponsor' ? !!rc.state.brand.sponsors?.some(Boolean) : !!rc.match;
 }

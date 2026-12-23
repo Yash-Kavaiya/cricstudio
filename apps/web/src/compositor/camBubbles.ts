@@ -25,6 +25,7 @@ export function bubblesVisible(state: StudioState): boolean {
 /** Same bar the scorebug uses, so a dragged frame lands where it is drawn. */
 function programBarOn(state: StudioState, match: MatchDetail | null): boolean {
   if (NO_SCOREBUG_SCENES.includes(state.scene)) return false;
+  if (state.featured) return true;
   const banner = state.banner;
   if (banner) {
     const active = banner.kind === 'sponsor' ? !!state.brand.sponsors?.some(Boolean) : !!match;

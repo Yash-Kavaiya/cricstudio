@@ -539,6 +539,35 @@ const fanPoll: SceneFn = (rc) => {
     text(ctx, 'FAN POLL', W / 2, 200, { size: 34, weight: 800, align: 'center', color: rc.accent, spacing: 10 });
     text(ctx, q, W / 2, 300, { size: 64, weight: 800, align: 'center', max: 1700 });
   });
+  const poll = rc.state.poll;
+  if (poll) {
+    const total = poll.votes.reduce((a, b) => a + b, 0);
+    const best = Math.max(...poll.votes);
+    const colors = [COL.gblue, COL.red, COL.yellow, COL.green];
+    const h = Math.min(150, 520 / poll.options.length);
+    poll.options.forEach((label, i) =>
+      fx(ctx, enter(age, 1 + i, 120), () => {
+        const y = 370 + i * (h + 18);
+        const share = total ? poll.votes[i] / total : 0;
+        const team = m?.teams.find((t) => t.name.toLowerCase() === label.toLowerCase() || t.abbr.toLowerCase() === label.toLowerCase());
+        const color = team ? teamColor(team) : colors[i % 4];
+        const lead = total > 0 && poll.votes[i] === best;
+        card(ctx, 240, y, 1440, h, { fill: COL.card, r: 24, stroke: lead ? color : undefined });
+        ctx.save();
+        rr(ctx, 240, y, 1440, h, 24);
+        ctx.clip();
+        ctx.fillStyle = hexA(color, 0.42);
+        ctx.fillRect(240, y, 1440 * share * clamp((age - 500) / 900), h);
+        ctx.restore();
+        text(ctx, `${i + 1}`, 300, y + h / 2 + 16, { size: 46, weight: 800, font: 'cond', color: COL.sub, align: 'center' });
+        text(ctx, label, 360, y + h / 2 + 15, { size: 42, weight: 700, max: 900 });
+        text(ctx, `${Math.round(share * 100)}%`, 1640, y + h / 2 + 20, { size: 58, weight: 800, font: 'cond', align: 'right' });
+      }),
+    );
+    const foot = `${total.toLocaleString('en-IN')} vote${total === 1 ? '' : 's'} · ${poll.open ? 'Type the number in the live chat to vote' : 'Voting is closed'}`;
+    fx(ctx, enter(age, 5), () => text(ctx, foot, W / 2, 945, { size: 30, weight: 600, color: COL.sub, align: 'center' }));
+    return;
+  }
   const opts = m?.teams.length ? m.teams.slice(0, 2).map((t) => ({ label: t.name, abbr: t.abbr, logo: t.logo, color: teamColor(t) })) : [{ label: 'Option A', abbr: 'A', logo: undefined, color: COL.gblue }, { label: 'Option B', abbr: 'B', logo: undefined, color: COL.red }];
   opts.forEach((o, i) =>
     fx(ctx, enter(age, 1 + i, 140), () => {

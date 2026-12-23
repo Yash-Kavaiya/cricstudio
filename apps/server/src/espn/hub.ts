@@ -23,7 +23,14 @@ interface Poller {
   listeners: Set<Listener>;
   errors: number;
   demo?: DemoReplay;
+  /** this node holds the match lock (it is the one polling ESPN) */
+  owner?: boolean;
 }
+
+const DETAIL_TTL_MS = 10_000;
+const DETAIL_CACHE_MAX = 100;
+/** slack on top of three missed polls before another node may take a match over */
+const LOCK_GRACE_MS = 15_000;
 
 export const parseMatchKey = (key: string) => {
   const [leagueId, eventId] = key.split(':');
@@ -39,6 +46,7 @@ export class MatchHub {
   private scorepanelCache: { at: number; data: MatchListItem[] } | null = null;
   private scorepanelInflight: Promise<MatchListItem[]> | null = null;
   private demoPreview = new DemoReplay();
+  private details = new Map<string, { at: number; p: Promise<MatchDetail> }>();
 
   constructor(
     private readonly bus: Bus,
@@ -85,6 +93,20 @@ export class MatchHub {
     const live = this.latest(key);
     if (live) return live;
     if (key === DEMO_KEY) return this.demoPreview.detail();
+    // public endpoint and up to 7 ESPN requests per miss: share one fetch between everyone asking
+    const hit = this.details.get(key);
+    if (hit && Date.now() - hit.at < DETAIL_TTL_MS) return hit.p;
+    const p = this.loadDetail(key);
+    this.details.delete(key);
+    this.details.set(key, { at: Date.now(), p });
+    if (this.details.size > DETAIL_CACHE_MAX) this.details.delete(this.details.keys().next().value!);
+    p.catch(() => {
+      if (this.details.get(key)?.p === p) this.details.delete(key); // never cache a failure
+    });
+    return p;
+  }
+
+  private async loadDetail(key: string): Promise<MatchDetail> {
     const { leagueId, eventId } = parseMatchKey(key);
     const store = new BallStore(this.client, leagueId, eventId, 6);
     const [summary, balls] = await Promise.all([this.client.summary(leagueId, eventId), store.sync().catch(() => [])]);
@@ -106,8 +128,7 @@ export class MatchHub {
       };
       const poller = p;
       p.unsub = this.bus.subscribe(`match:${key}`, (u: MatchUpdate) => {
-        poller.latest = u.detail;
-        for (const l of poller.listeners) l(u);
+        this.deliver(poller, u);
       });
       if (key === DEMO_KEY) p.demo = new DemoReplay();
       else {
@@ -128,6 +149,8 @@ export class MatchHub {
         if (cur.timer) clearTimeout(cur.timer);
         cur.unsub();
         this.pollers.delete(key);
+        // let another node that still shows this match take over at once
+        if (cur.owner) void this.bus.release(`lock:match:${key}`).catch(() => undefined);
       }
     };
   }
@@ -137,13 +160,34 @@ export class MatchHub {
     const p = this.pollers.get(DEMO_KEY);
     if (!p?.demo) return;
     for (let i = 0; i < n; i++) p.demo.step();
-    void this.publishDemo(p);
+    this.publishDemo(p);
   }
 
-  private async publishDemo(p: Poller) {
+  private deliver(p: Poller, u: MatchUpdate) {
+    p.latest = u.detail;
+    for (const l of p.listeners) {
+      try {
+        l(u);
+      } catch (e) {
+        console.error('[hub] listener failed:', e); // one studio must not cost the others their scores
+      }
+    }
+  }
+
+  /** Every node gets the update through the bus; if the bus is down, at least our own studios do. */
+  private async publish(p: Poller, u: MatchUpdate) {
+    try {
+      await this.bus.publish(`match:${p.key}`, u);
+    } catch {
+      this.deliver(p, u);
+    }
+  }
+
+  private publishDemo(p: Poller) {
     const detail = p.demo!.detail();
     const events = p.detector.process(p.demo!.balls(), 'in');
-    await this.bus.publish(`match:${p.key}`, { detail, events } satisfies MatchUpdate);
+    // the replay runs separately on every node, so it stays off the shared bus
+    this.deliver(p, { detail, events });
   }
 
   private async tick(p: Poller) {
@@ -154,17 +198,24 @@ export class MatchHub {
         if (p.latest) {
           if (!p.demo.step()) p.detector = new EventDetector(p.key); // loop restart
         }
-        await this.publishDemo(p);
+        this.publishDemo(p);
         next = config.demoBallMs;
       } else {
-        const lockTtl = Math.max(config.pollIdleMs, config.pollLiveMs) * 3;
-        if (await this.bus.tryLock(`lock:match:${p.key}`, lockTtl)) {
+        // short lease while the match is live: if the polling node dies, another takes over in seconds
+        const every = p.latest && p.latest.state !== 'in' ? config.pollIdleMs : config.pollLiveMs;
+        // bus down → poll anyway; duplicate polling beats frozen scores
+        p.owner = await this.bus.tryLock(`lock:match:${p.key}`, every * 3 + LOCK_GRACE_MS).catch(() => true);
+        if (p.owner) {
           const { leagueId, eventId } = parseMatchKey(p.key);
           const [summary, balls] = await Promise.all([this.client.summary(leagueId, eventId), p.store!.sync()]);
           const [detail] = await stripBrokenLogos([buildMatchDetail({ leagueId, eventId, summary, balls })]);
           const events = p.detector.process(balls, detail.state);
-          await this.bus.publish(`match:${p.key}`, { detail, events } satisfies MatchUpdate);
+          await this.publish(p, { detail, events });
           next = detail.state === 'in' ? config.pollLiveMs : config.pollIdleMs;
+        } else if (!p.latest) {
+          // another node polls; don't wait up to a minute for its next update to show something
+          const detail = await this.fetchDetail(p.key);
+          if (!p.latest) this.deliver(p, { detail, events: [] });
         }
       }
       p.errors = 0;

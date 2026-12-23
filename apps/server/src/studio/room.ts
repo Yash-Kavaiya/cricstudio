@@ -13,12 +13,21 @@ import type { MatchHub } from '../espn/hub';
 import { decrypt, encrypt } from '../store/crypto';
 import { CLOUD_STT, cricketHints, silentWav, transcribeWith, type CloudStt } from '../stt/providers';
 import type { Repo, StudioRecord } from '../store/repo';
+import { isManualKey, manualKey } from '@cricstudio/cricket-engine';
+import type { ScorerView } from '@cricstudio/shared';
+import { AlertSender, StreamWatch } from '../features/alerts';
+import { AudienceFeed, Poll } from '../features/audience';
+import { Clips } from '../features/clips';
+import { ManualScoring } from '../features/scoring';
+import { SponsorLog } from '../features/sponsors';
+import type { AudienceMessage } from '@cricstudio/shared';
 import type { Bus } from '../bus';
 import { LivePipeline, type StreamTarget } from '../stream/pipeline';
 import { CloudProducer, findChrome } from '../worker/cloudProducer';
 
-const LEASE_TTL_MS = 20_000;
-const PERSISTED = ['scene', 'baseScene', 'automation', 'rules', 'music', 'brand', 'countdownTo', 'announcement', 'banner', 'spotlightId', 'autopilot', 'wantLive', 'stt'] as const;
+export const LEASE_TTL_MS = 20_000;
+export const liveLeaseKey = (studioId: string) => `cs:live:${studioId}`;
+const PERSISTED = ['scene', 'baseScene', 'automation', 'rules', 'music', 'brand', 'countdownTo', 'announcement', 'banner', 'spotlightId', 'autopilot', 'wantLive', 'stt', 'poll', 'autoClips'] as const;
 
 export function defaultState(rec: StudioRecord): StudioState {
   return {
@@ -85,6 +94,8 @@ export function defaultState(rec: StudioRecord): StudioState {
     stt: { provider: 'browser', language: 'en-IN', geminiModel: 'gemini-2.5-flash', configured: { gnani: false, google: false, gemini: false } },
     transition: 'fadeZoom',
     wantLive: false,
+    replay: { armed: false, source: null, playing: null },
+    autoClips: true,
   };
 }
 
@@ -108,6 +119,10 @@ export class StudioRoom {
   cloud: CloudProducer | null = null;
   producerId: string | null = null; // cloud producer socket
   hostLeftTimer: NodeJS.Timeout | null = null;
+  readonly loadedAt = Date.now();
+  /** set by the manager: called when this room may no longer be needed on this instance */
+  onIdle: () => void = () => {};
+  private starting = false;
   private unsubMatch: (() => void) | null = null;
   private emitQueued = false;
   private persistTimer: NodeJS.Timeout | null = null;
@@ -117,6 +132,20 @@ export class StudioRoom {
   private leaseTimer: NodeJS.Timeout | null = null;
   /** encrypted speech-to-text API keys (never broadcast) */
   private sttKeys: Partial<Record<CloudStt, string>> = {};
+  /** phones on the scoring pad (they are not participants, but they keep the room open) */
+  readonly scorers = new Set<string>();
+  readonly scoring: ManualScoring;
+  readonly sponsors: SponsorLog;
+  readonly alerts: AlertSender;
+  readonly audience: AudienceFeed;
+  readonly poll: Poll;
+  readonly clips: Clips;
+  readonly audienceLog: AudienceMessage[] = [];
+  private audienceOut: AudienceMessage[] = [];
+  private featureTimer: NodeJS.Timeout | null = null;
+  private replayTimer: NodeJS.Timeout | null = null;
+  private replaySeq = 0;
+  private second: NodeJS.Timeout;
 
   constructor(
     readonly record: StudioRecord,
@@ -166,6 +195,26 @@ export class StudioRoom {
     });
     this.autoMatchTimer = setInterval(() => void this.autoMatch(), 60_000);
     this.autoMatchTimer.unref?.();
+
+    const priv = saved as { manual?: any; sponsorLog?: any; alerts?: any; audience?: any };
+    this.scoring = new ManualScoring(record.id, priv.manual ?? null, (u) => this.onScore(u));
+    this.state.manualMatch = this.scoring.title;
+    this.sponsors = new SponsorLog(priv.sponsorLog);
+    this.alerts = new AlertSender(priv.alerts);
+    this.poll = new Poll(this.state.poll);
+    this.clips = new Clips(
+      record.id,
+      (list) => this.toHost('clips:list', list),
+      (line) => this.logToHost(line),
+    );
+    this.audience = new AudienceFeed(
+      priv.audience,
+      (m, voter) => this.onAudience(m, voter),
+      () => this.commit(),
+    );
+    this.state.audience = this.audience.status;
+    this.second = setInterval(() => this.everySecond(), 1000);
+    this.second.unref?.();
     if (record.matchKey) this.setMatch(record.matchKey);
   }
 
@@ -185,42 +234,79 @@ export class StudioRoom {
     return this.state.participants.filter((p) => p.role === 'guest');
   }
 
+  /* ---------------- match scored by hand ---------------- */
+
+  private get scoringOnAir() {
+    return this.state.matchKey === manualKey(this.state.id);
+  }
+
+  scorerView(): ScorerView {
+    return this.scoring.view(this.state.name, this.scoringOnAir);
+  }
+
+  private onScore({ detail, events, undone }: { detail: MatchDetail; events: CricketEvent[]; undone?: boolean }) {
+    this.state.manualMatch = this.scoring.title;
+    if (this.scoringOnAir) {
+      if (undone) {
+        this.automation.dropOverlays();
+        this.clips.cancel();
+      }
+      this.onMatch(detail, events, false);
+    } else if (!this.state.matchKey) this.setMatch(manualKey(this.state.id)); // nothing else is on: show it
+    this.commit();
+    this.io.to(this.scoreRoom).emit('score:view', this.scorerView());
+  }
+
+  get scoreRoom() {
+    return `score:${this.state.id}`;
+  }
+
+  private onMatch(detail: MatchDetail, events: CricketEvent[], first: boolean) {
+    this.latestMatch = detail;
+    this.io.to(this.roomName).emit('match:update', detail);
+    if (first && this.state.autopilot.enabled) {
+      this.commentator.intro(detail, this.state.brand.title);
+      // open the show on the new match with the 3D fly-in; the rotation carries on after it
+      this.automation.cut('intro3d', { base: true });
+      this.commit();
+    }
+    if (events.length) {
+      this.io.to(this.roomName).emit('match:events', events);
+      this.automation.onEvents(events);
+      this.commentator.onEvents(events);
+      if (this.isLive && this.state.autoClips !== false) this.clips.onEvents(events);
+    }
+  }
+
   setMatch(key: string | null) {
+    // a hand-scored match only exists inside its own studio
+    if (isManualKey(key) && (key !== manualKey(this.state.id) || !this.scoring.match)) key = null;
+    const wasScoring = this.scoringOnAir;
     this.unsubMatch?.();
     this.unsubMatch = null;
     this.latestMatch = null;
     this.postSince = 0;
     this.state.matchKey = key;
     this.automation.refreshPlaylist();
-    if (key) {
+    if (isManualKey(key)) this.onMatch(this.scoring.detail()!, [], true);
+    else if (key) {
       let first = true;
       this.unsubMatch = this.hub.subscribe(key, ({ detail, events }) => {
-        this.latestMatch = detail;
-        this.io.to(this.roomName).emit('match:update', detail);
-        if (first) {
-          first = false;
-          if (this.state.autopilot.enabled) {
-            this.commentator.intro(detail, this.state.brand.title);
-            // open the show on the new match with the 3D fly-in; the rotation carries on after it
-            this.automation.cut('intro3d', { base: true });
-            this.commit();
-          }
-        }
-        if (events.length) {
-          this.io.to(this.roomName).emit('match:events', events);
-          this.automation.onEvents(events);
-          this.commentator.onEvents(events);
-        }
+        this.onMatch(detail, events, first);
+        first = false;
       });
     }
-    void this.repo.updateStudio(this.state.id, { matchKey: key });
+    if (wasScoring !== this.scoringOnAir) this.io.to(this.scoreRoom).emit('score:view', this.scorerView());
+    // a database hiccup here must not become an unhandled rejection (that ends the process)
+    this.repo.updateStudio(this.state.id, { matchKey: key }).catch((e) => console.warn(`[studio] save match ${this.state.id} failed:`, (e as Error).message));
     this.commit();
   }
 
   /** 24/7: keep a live match on air; fall back to the demo replay when nothing is live. */
   async autoMatch(force = false) {
     const ap = this.state.autopilot;
-    if (!ap.enabled || !ap.autoMatch) return;
+    // someone is scoring this match by hand: only the host switches away from it
+    if (!ap.enabled || !ap.autoMatch || this.scoringOnAir) return;
     const cur = this.latestMatch;
     if (cur?.state === 'post') this.postSince ||= Date.now();
     const curDone = !!cur && cur.state === 'post' && Date.now() - this.postSince > 10 * 60_000;
@@ -412,11 +498,30 @@ export class StudioRoom {
 
   async loadTargets(): Promise<StreamTarget[]> {
     const dests = (await this.repo.listDestinations(this.state.id)).filter((d) => d.enabled);
-    return dests.map((d) => ({ id: d.id, platform: d.platform, name: d.name, url: d.url, key: decrypt(d.keyEnc) }));
+    return dests.flatMap((d) => {
+      try {
+        return [{ id: d.id, platform: d.platform, name: d.name, url: d.url, key: decrypt(d.keyEnc) }];
+      } catch {
+        // STREAM_KEY_SECRET changed since this key was saved: the other platforms can still go live
+        this.logToHost(`[${d.name}] skipped: its saved stream key can't be read. Enter the key again.`);
+        return [];
+      }
+    });
   }
 
   async startLive(broadcaster: 'host' | 'cloud'): Promise<{ ok: boolean; error?: string }> {
-    if (this.pipeline?.running) return { ok: false, error: 'Already live' };
+    // `starting` covers the awaits below: a double click would otherwise start two encoders and
+    // orphan the first, which keeps pushing to the same stream key
+    if (this.pipeline?.running || this.starting) return { ok: false, error: 'Already live' };
+    this.starting = true;
+    try {
+      return await this.goLive(broadcaster);
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  private async goLive(broadcaster: 'host' | 'cloud'): Promise<{ ok: boolean; error?: string }> {
     if (config.streamingDisabled) {
       return {
         ok: false,
@@ -435,6 +540,9 @@ export class StudioRoom {
     this.startLease();
     const p = new LivePipeline(this.state.id, targets, broadcaster);
     this.pipeline = p;
+    const watch = new StreamWatch();
+    p.on('programReset', () => this.clips.ring.reset());
+    p.on('program', (buf: Buffer) => this.clips.ring.push(buf));
     let lastLogged = '';
     p.on('status', (s: LiveStatus) => {
       if (this.pipeline !== p) return;
@@ -443,6 +551,7 @@ export class StudioRoom {
         lastLogged = sig;
         this.streamLog(`status ${s.state}${s.error ? ` · ${s.error}` : ''} · fps=${s.fps ?? '-'} speed=${s.speed ?? '-'} · ${s.destinations.map((d) => `${d.name}=${d.state}${d.error ? ` (${d.error})` : ''}`).join(', ')}`);
       }
+      if (this.alerts.enabled) for (const text of watch.check(s)) void this.alert(text);
       this.state.live = { ...s, mode: 'mesh', broadcaster: this.state.live.broadcaster ?? broadcaster };
       this.commit({ persist: false }); // ~every 2 s while live; live status is never persisted
     });
@@ -504,7 +613,7 @@ export class StudioRoom {
   }
 
   private get leaseKey() {
-    return `cs:live:${this.state.id}`;
+    return liveLeaseKey(this.state.id);
   }
 
   /** Renew the live lease; if another instance took it, stop our copy of the stream. */
@@ -520,6 +629,7 @@ export class StudioRoom {
       this.pipeline = null;
       await this.cloud?.stop();
       this.cloud = null;
+      this.onIdle(); // don't keep commentating from here alongside the new owner
     }, 5000);
     this.leaseTimer.unref?.();
   }
@@ -532,7 +642,8 @@ export class StudioRoom {
 
   /** Server instance shutting down: stop cleanly but keep `wantLive` so the next instance resumes. */
   async suspendLive() {
-    if (!this.pipeline?.running) return;
+    // settings changed in the last seconds are still waiting on the save debounce
+    if (!this.pipeline?.running) return this.persistTimer ? this.persist() : undefined;
     this.pipeline.stop();
     this.pipeline = null;
     await this.cloud?.stop();
@@ -544,6 +655,7 @@ export class StudioRoom {
   async stopLive() {
     this.streamLog('stop requested (End broadcast)');
     this.state.wantLive = false;
+    this.clips.flush(); // a clip still waiting for its last seconds gets what there is
     this.stopLease();
     this.pipeline?.stop();
     this.pipeline = null;
@@ -560,6 +672,84 @@ export class StudioRoom {
     };
     this.commit();
     void this.persist();
+  }
+
+  /* ---------------- viewers, replay, alerts ---------------- */
+
+  private toHost(event: string, payload: unknown) {
+    const h = this.host;
+    if (h) this.io.to(h.id).emit(event, payload);
+  }
+
+  private onAudience(m: AudienceMessage, voter: string) {
+    this.audienceLog.push(m);
+    if (this.audienceLog.length > 100) this.audienceLog.shift();
+    this.audienceOut.push(m); // sent to the host once a second, however busy the chat is
+    if (this.audienceOut.length > 60) this.audienceOut.shift();
+    if (this.poll.vote(voter, m.text)) this.pollDirty = true;
+  }
+  private pollDirty = false;
+  private sponsorSavedAt = 0;
+
+  private everySecond() {
+    this.sponsors.tick(this.state, this.state.live.state === 'live');
+    if (this.sponsors.dirty && Date.now() - this.sponsorSavedAt > 15_000) {
+      this.sponsors.dirty = false;
+      this.sponsorSavedAt = Date.now();
+      void this.persist();
+    }
+    if (this.audienceOut.length) this.toHost('audience:msgs', this.audienceOut.splice(0));
+    if (this.pollDirty) this.pollChanged();
+  }
+
+  pollChanged() {
+    this.pollDirty = false;
+    this.state.poll = this.poll.state;
+    this.commit();
+  }
+
+  /** put one viewer comment on screen for a while (null takes it off) */
+  feature(id: unknown) {
+    if (this.featureTimer) clearTimeout(this.featureTimer);
+    this.featureTimer = null;
+    const m = id === null ? null : this.audienceLog.find((x) => x.id === id);
+    if (m === undefined) throw new Error('That comment is no longer available');
+    this.state.featured = m;
+    if (m) this.featureTimer = setTimeout(() => this.feature(null), 12_000);
+    this.commit();
+  }
+
+  armReplay(armed: boolean, source: unknown) {
+    const id = typeof source === 'string' && this.state.participants.some((p) => p.id === source) ? source : null;
+    this.stopReplay();
+    this.state.replay = { armed, source: id, playing: null };
+    this.commit();
+  }
+
+  playReplay(seconds: number, speed: number) {
+    if (!this.state.replay?.armed) throw new Error('Turn on instant replay first');
+    this.stopReplay();
+    this.state.replay = { ...this.state.replay, playing: { seq: ++this.replaySeq + this.loadedAt, startedAt: Date.now(), seconds, speed } };
+    this.replayTimer = setTimeout(() => this.stopReplay(), (seconds / speed) * 1000 + 700);
+    this.commit();
+  }
+
+  stopReplay() {
+    if (this.replayTimer) clearTimeout(this.replayTimer);
+    this.replayTimer = null;
+    if (!this.state.replay?.playing) return;
+    this.state.replay = { ...this.state.replay, playing: null };
+    this.commit();
+  }
+
+  private async alert(text: string) {
+    for (const r of await this.alerts.send(`${text}\nStudio: ${this.state.name}`)) if (!r.ok) this.logToHost(`${r.channel} alert not sent: ${r.error}`);
+  }
+
+  /** Someone was removed from the team: old links stop working and whoever used them is disconnected. */
+  replaceKeys(patch: Pick<StudioRecord, 'hostTokenHash' | 'guestTokenHash' | 'programTokenHash' | 'guestTokenEnc'>) {
+    Object.assign(this.record, patch);
+    for (const id of [...this.state.participants.map((p) => p.id), ...this.scorers]) this.io.sockets.sockets.get(id)?.disconnect(true);
   }
 
   private logToHost(line: string) {
@@ -710,7 +900,7 @@ export class StudioRoom {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = null;
     this.persistDueBy = 0;
-    const settings = JSON.stringify({ ...Object.fromEntries(PERSISTED.map((k) => [k, this.state[k]])), sttKeys: this.sttKeys });
+    const settings = JSON.stringify({ ...Object.fromEntries(PERSISTED.map((k) => [k, this.state[k]])), sttKeys: this.sttKeys, manual: this.scoring.match ?? undefined, sponsorLog: this.sponsors, alerts: this.alerts, audience: this.audience });
     const name = this.state.name;
     if (settings === this.savedSettings && name === this.savedName) return;
     this.savedSettings = settings;
@@ -760,7 +950,9 @@ export class StudioRoom {
   }
 
   get keepAlive() {
-    return this.isLive || this.state.wantLive;
+    // `wantLive` alone is not enough: the database remembers it, and the resume loop (or the host
+    // rejoining) loads the room again. LiveKit streams have no local pipeline, only this state.
+    return this.isLive || this.starting || (this.state.live.mode === 'livekit' && this.state.live.state === 'live');
   }
 
   dispose() {
@@ -769,6 +961,10 @@ export class StudioRoom {
     this.automation.dispose();
     this.commentator.dispose();
     clearInterval(this.autoMatchTimer);
+    clearInterval(this.second);
+    this.stopReplay();
+    if (this.featureTimer) clearTimeout(this.featureTimer);
+    this.audience.dispose();
     this.pipeline?.stop();
     void this.cloud?.stop();
     if (this.persistTimer) clearTimeout(this.persistTimer);

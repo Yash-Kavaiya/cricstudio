@@ -1,9 +1,12 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { config } from '../config';
 
 let key: Buffer | null = null;
+
+/** the server's secret key, for signing links */
+export const serverKey = () => getKey();
 
 function getKey(): Buffer {
   if (key) return key;
@@ -46,6 +49,9 @@ export function tokenMatches(token: string | undefined, hash: string): boolean {
   const b = Buffer.from(hash, 'hex');
   return a.length === b.length && timingSafeEqual(a, b);
 }
+
+/** Scoring link: derived from the host key, so replacing that key also cancels the scoring link. */
+export const scorerToken = (studioId: string, hostTokenHash: string) => createHmac('sha256', getKey()).update(`scorer|${studioId}|${hostTokenHash}`).digest('base64url').slice(0, 24);
 
 export function maskKey(k: string): string {
   if (k.length <= 6) return '••••';

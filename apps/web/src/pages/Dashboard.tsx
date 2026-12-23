@@ -29,7 +29,9 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import type { MatchListItem } from '@cricstudio/shared';
 import { useColorMode } from '../App';
+import { AccountButton } from '../components/AccountButton';
 import { Icon } from '../components/Icon';
+import { account, useAccount } from '../lib/account';
 import { Logo } from '../components/Logo';
 import { api } from '../lib/api';
 import { studioStore, type SavedStudio } from '../lib/storage';
@@ -88,6 +90,41 @@ export function Dashboard() {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<SavedStudio[]>(studioStore.all());
+  const me = useAccount();
+  const onlyHere = me ? saved.filter((s) => !me.studios.includes(s.id)) : [];
+  const [keptNote, setKeptNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    void account.sync().catch(() => undefined).then(() => setSaved(studioStore.all()));
+  }, []);
+
+  /** returns the new studio, already saved in this browser and (when signed in) in the account */
+  const newStudio = async (title: string, mk: string | null) => {
+    const { scorerToken, ...r } = await api.createStudio(title, mk);
+    const s: SavedStudio = { ...r, matchKey: mk, createdAt: Date.now() };
+    studioStore.save(s);
+    await account.keep(s).catch(() => undefined); // still in this browser; the dashboard offers to save it again
+    setSaved(studioStore.all());
+    return { ...r, scorerToken };
+  };
+
+  const scoreLocal = async () => {
+    setBusy(true);
+    try {
+      nav(`/score/${(await newStudio('Local match', null)).scorerToken}`);
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const keepAll = async () => {
+    const bad: string[] = [];
+    for (const s of onlyHere) await account.keep(s).catch((e) => bad.push(`${s.name}: ${(e as Error).message}`));
+    setKeptNote(bad.length ? bad.join(' · ') : 'Saved to your account.');
+  };
 
   useEffect(() => {
     let alive = true;
@@ -128,13 +165,10 @@ export function Dashboard() {
     setBusy(true);
     try {
       const mk = create?.match ? (create.match.isDemo ? 'demo:replay' : `${create.match.leagueId}:${create.match.id}`) : null;
-      const r = await api.createStudio(name, mk);
-      const s: SavedStudio = { ...r, matchKey: mk, createdAt: Date.now() };
-      studioStore.save(s);
-      setSaved(studioStore.all());
+      const r = await newStudio(name, mk);
       nav(`/studio/${r.id}`);
     } catch (e) {
-      setError((e as Error).message);
+      setNotice((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -158,7 +192,8 @@ export function Dashboard() {
               <Icon name={mode === 'dark' ? 'light_mode' : 'dark_mode'} />
             </IconButton>
           </Tooltip>
-          <Button variant="contained" startIcon={<Icon name="add" />} onClick={() => openCreate(null)}>
+          <AccountButton onChange={() => setSaved(studioStore.all())} />
+          <Button variant="contained" startIcon={<Icon name="add" />} onClick={() => openCreate(null)} sx={{ flexShrink: 0 }}>
             New studio
           </Button>
         </Toolbar>
@@ -171,6 +206,9 @@ export function Dashboard() {
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
               Pick a match — live scores, ball-by-ball, scorecards and automated scenes are wired in for you. Stream to YouTube, Facebook, X and Twitch at once.
             </Typography>
+            <Button variant="outlined" startIcon={<Icon name="sports_cricket" />} disabled={busy} onClick={() => void scoreLocal()} sx={{ mt: 1.5 }}>
+              Score a local match
+            </Button>
           </Box>
           <ToggleButtonGroup exclusive size="small" value={filter} onChange={(_, v) => v && setFilter(v)} sx={{ '& .MuiToggleButton-root': { px: 2, borderRadius: 999 } }}>
             <ToggleButton value="in">Live ({counts.in})</ToggleButton>
@@ -192,16 +230,27 @@ export function Dashboard() {
                   icon={<Icon name="video_camera_front" size={18} />}
                   label={s.name}
                   onClick={() => nav(`/studio/${s.id}`)}
-                  onDelete={() => {
-                    studioStore.remove(s.id);
-                    setSaved(studioStore.all());
-                  }}
+                  onDelete={
+                    me?.studios.includes(s.id)
+                      ? undefined
+                      : () => {
+                          studioStore.remove(s.id);
+                          setSaved(studioStore.all());
+                        }
+                  }
                   sx={{ py: 2.2, px: 0.5 }}
                 />
               ))}
             </Stack>
+            {onlyHere.length > 0 && (
+              <Button size="small" sx={{ mt: 1 }} onClick={() => void keepAll()}>
+                {onlyHere.length === 1 ? 'Save 1 studio' : `Save ${onlyHere.length} studios`} from this browser to my account
+              </Button>
+            )}
+            {keptNote && <Alert severity="info" sx={{ mt: 1 }} onClose={() => setKeptNote(null)}>{keptNote}</Alert>}
           </Box>
         )}
+        {notice && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setNotice(null)}>{notice}</Alert>}
 
         {error && (
           <Alert severity="warning" sx={{ mb: 2 }}>

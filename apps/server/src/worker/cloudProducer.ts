@@ -21,6 +21,16 @@ export function findChrome(): string | null {
   return CANDIDATES.find((p) => existsSync(p)) ?? null;
 }
 
+/** Close Chrome, or kill it: a hung browser never answers close() and would block every later restart. */
+async function closeBrowser(b: Browser | null) {
+  if (!b) return;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((r) => (timer = setTimeout(() => r(false), 5000)));
+  const closed = await Promise.race([b.close().then(() => true, () => false), late]);
+  clearTimeout(timer);
+  if (!closed) b.process()?.kill('SIGKILL');
+}
+
 export interface ProducerHealth {
   fps: number;
   heapMb: number;
@@ -93,6 +103,7 @@ export class CloudProducer extends EventEmitter {
     if (process.platform === 'linux') args.push('--no-sandbox', '--disable-setuid-sandbox');
     try {
       const browser = await puppeteer.launch({ executablePath: exe, headless: true, args, defaultViewport: { width: 1920, height: 1080 } });
+      if (this.stopped) return void closeBrowser(browser); // show ended while Chrome was starting
       this.browser = browser;
       this.startedAt = Date.now();
       this.lastBeat = Date.now();
@@ -104,6 +115,10 @@ export class CloudProducer extends EventEmitter {
       const page = await browser.newPage();
       page.on('console', (m) => {
         if (m.type() === 'error') this.emit('log', `[producer] ${m.text()}`.slice(0, 300));
+      });
+      // the tab itself crashed (e.g. out of memory): restart now instead of waiting 40 s for the heartbeat
+      page.on('error', (e) => {
+        if (this.browser === browser) void this.restart(`page crashed: ${e.message}`);
       });
       page.on('pageerror', (e) => this.emit('log', `[producer] ${String(e)}`.slice(0, 300)));
       await page.goto(this.url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
@@ -138,7 +153,7 @@ export class CloudProducer extends EventEmitter {
     this.emit('log', `[producer] restarting: ${reason}`);
     const old = this.browser;
     this.browser = null;
-    await old?.close().catch(() => undefined);
+    await closeBrowser(old);
     this.restarting = false;
     if (!this.stopped) await this.launch();
   }
@@ -148,6 +163,6 @@ export class CloudProducer extends EventEmitter {
     if (this.watchdog) clearInterval(this.watchdog);
     const b = this.browser;
     this.browser = null;
-    await b?.close().catch(() => undefined);
+    await closeBrowser(b);
   }
 }

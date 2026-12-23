@@ -346,7 +346,7 @@ export function buildOverSummaries(balls: Ball[], innings: number): { overs: Ove
         wicket: b.inningsWickets,
         runs: b.inningsRuns,
         over: b.over,
-        batter: b.batsman?.name ?? '',
+        batter: b.outBatter?.name ?? b.batsman?.name ?? '',
       });
     }
   }

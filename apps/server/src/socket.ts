@@ -23,7 +23,8 @@ import {
 import { pickTransition } from './automation/rules';
 import { config, iceServers } from './config';
 import type { MatchHub } from './espn/hub';
-import { tokenMatches } from './store/crypto';
+import { hashToken, scorerToken, tokenMatches } from './store/crypto';
+import { StaleScore } from './features/scoring';
 import { CLOUD_STT, type CloudStt } from './stt/providers';
 import type { StudioManager } from './studio/manager';
 import type { StudioRoom } from './studio/room';
@@ -33,6 +34,8 @@ interface SocketData {
   studioId?: string;
   role?: Participant['role'];
   name?: string;
+  /** set on the phone scoring pad, which gets no other powers */
+  scoreStudioId?: string;
   /** cloud producer (headless Chrome) */
   producer?: boolean;
 }
@@ -81,10 +84,32 @@ function sanitizeAutopilot(cur: AutopilotSettings, p: Partial<AutopilotSettings>
   };
 }
 
+/**
+ * Wrap a socket handler so nothing a client sends can throw out of it. Socket.IO runs handlers
+ * outside any try/catch: a missing payload (`emit('chat:send')`) would otherwise be an uncaught
+ * exception that kills the process and every live stream on it.
+ */
+export function guarded(event: string, fn: (...args: any[]) => unknown) {
+  const fail = (e: unknown) => console.warn(`[socket] ${event} failed:`, (e as Error)?.message ?? e);
+  return (...raw: any[]) => {
+    const ack = typeof raw.at(-1) === 'function' ? raw.pop() : undefined;
+    // clients may omit the payload; handlers always get an object first and a callable ack (or none) last
+    const args = raw.length ? [raw[0] === undefined ? {} : raw[0]] : [{}];
+    try {
+      const out = fn(...args, ...(ack ? [ack] : []));
+      if (out instanceof Promise) out.catch(fail);
+    } catch (e) {
+      fail(e);
+    }
+  };
+}
+
 export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub, livekit: LiveKitService) {
   io.on('connection', (socket: Socket) => {
     const data = socket.data as SocketData;
+    const on = (event: string, fn: (...args: any[]) => unknown) => socket.on(event, guarded(event, fn));
     const chatLimit = rateLimiter(1, 5);
+    const captionLimit = rateLimiter(5, 10);
     const updateLimit = rateLimiter(10, 20); // participant toggles + bubble drags
     const ttsLimit = rateLimiter(2, 6);
 
@@ -99,7 +124,11 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
         .catch((e) => ack({ ok: false, error: (e as Error).message }));
     };
 
-    socket.on('studio:join', async (req: JoinRequest, ack: (r: JoinResponse) => void = noop) => {
+    let joining = false;
+    on('studio:join', async (req: JoinRequest, ack: (r: JoinResponse) => void = noop) => {
+      // one studio per socket: a second join would leave a ghost participant behind
+      if (joining || data.studioId) return ack({ ok: false, error: 'Already joined' });
+      joining = true;
       try {
         const r = await studios.load(req.studioId);
         if (!r) return ack({ ok: false, error: 'Studio not found' });
@@ -108,6 +137,8 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
         const hash = req.role === 'host' ? rec.hostTokenHash : req.role === 'guest' ? rec.guestTokenHash : rec.programTokenHash;
         const ok = isWorker || tokenMatches(req.token, hash) || (req.role === 'program' && tokenMatches(req.token, rec.hostTokenHash));
         if (!ok) return ack({ ok: false, error: 'Invalid or expired link' });
+        // dropped while the studio was loading: 'disconnect' has already run, so nobody would remove them
+        if (!socket.connected) return;
         if (req.role === 'guest' && r.guests().length >= MAX_GUESTS) {
           return ack({ ok: false, error: `This studio is full — max ${MAX_GUESTS} guest speakers + 1 host.` });
         }
@@ -123,7 +154,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
             r.hostLeftTimer = null;
           }
           // server restarted mid-show: pick the stream back up once the host is in the room
-          setTimeout(() => void r.resumeHostStream(socket.id), 1500);
+          setTimeout(() => void r.resumeHostStream(socket.id).catch((e) => r.streamLog(`resume failed: ${(e as Error).message}`)), 1500);
         }
         data.studioId = r.state.id;
         data.role = req.role;
@@ -148,15 +179,27 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
         ack({ ok: true, selfId: socket.id, state: r.state, iceServers: iceServers(), mediaMode: r.state.live.mode });
         if (r.latestMatch) socket.emit('match:update', r.latestMatch);
         socket.emit('chat:history', r.chat.slice(-50));
+        if (req.role === 'host') {
+          socket.emit('audience:msgs', r.audienceLog);
+          void r.clips.all().then((list) => socket.emit('clips:list', list));
+        }
         if (isWorker) r.onProducerJoined(socket.id);
         // host browser reconnected while it is the producer → resume feeding the pipeline
         if (req.role === 'host' && r.isLive && r.state.live.broadcaster === 'host') socket.emit('producer:start');
       } catch (e) {
         ack({ ok: false, error: (e as Error).message });
+      } finally {
+        joining = false;
       }
     });
 
-    socket.on('disconnect', () => {
+    on('disconnect', () => {
+      if (data.scoreStudioId) {
+        const id = data.scoreStudioId;
+        studios.get(id)?.scorers.delete(socket.id);
+        setTimeout(() => studios.maybeUnload(id), 30_000).unref();
+        return;
+      }
       const r = room();
       if (!r) return;
       r.state.participants = r.state.participants.filter((p) => p.id !== socket.id);
@@ -171,7 +214,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
 
     /* ---------------- host controls ---------------- */
 
-    socket.on(
+    on(
       'studio:scene',
       asHost((r, { scene, pinSeconds = 30 }: { scene: StudioState['scene']; pinSeconds?: number }, ack: Ack = noop) => {
         if (!SCENE_IDS.includes(scene)) return ack({ ok: false, error: 'Unknown scene' });
@@ -186,7 +229,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'studio:announce',
       asHost((r, a: { title?: string; text?: string; show?: boolean; speak?: boolean } | null, ack: Ack = noop) => {
         const s = r.state;
@@ -214,7 +257,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'studio:overlay',
       asHost((r, o: { id: any; title: string; subtitle?: string; ms?: number; sfx?: any } | null, ack: Ack = noop) => {
         if (!o) {
@@ -225,7 +268,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'studio:patch',
       asHost(async (r, patch: Partial<StudioState>, ack: Ack = noop) => {
         const s = r.state;
@@ -279,6 +322,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
           const kind = patch.banner?.kind;
           s.banner = kind === 'sponsor' || kind === 'quickScore' ? { kind, since: Date.now() } : null;
         }
+        if (typeof patch.autoClips === 'boolean') s.autoClips = patch.autoClips;
         if (patch.spotlightId !== undefined) s.spotlightId = patch.spotlightId;
         if (typeof patch.name === 'string' && patch.name.trim()) s.name = patch.name.trim().slice(0, 80);
         if (patch.matchKey !== undefined && patch.matchKey !== s.matchKey) r.setMatch(patch.matchKey);
@@ -288,7 +332,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on('studio:bubble', (body: { participantId?: string; patch?: BubblePatch }, ack: Ack = noop) => {
+    on('studio:bubble', (body: { participantId?: string; patch?: BubblePatch }, ack: Ack = noop) => {
       const r = room();
       if (!r) return ack({ ok: false });
       if (!updateLimit()) return ack({ ok: false, error: 'Too many updates — slow down' });
@@ -312,7 +356,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       ack({ ok: true });
     });
 
-    socket.on(
+    on(
       'studio:stage',
       asHost((r, { participantId, onStage }: { participantId: string; onStage: boolean }, ack: Ack = noop) => {
         const p = r.state.participants.find((x) => x.id === participantId);
@@ -324,7 +368,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'studio:kick',
       asHost((r, { participantId }: { participantId: string }, ack: Ack = noop) => {
         const target = io.sockets.sockets.get(participantId);
@@ -336,14 +380,14 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'participant:muteRequest',
       asHost((r, { participantId }: { participantId: string }) => {
         if (r.state.participants.some((p) => p.id === participantId)) io.to(participantId).emit('participant:muteRequest');
       }),
     );
 
-    socket.on(
+    on(
       'automation:accept',
       asHost((r, { event }: { event: CricketEvent }, ack: Ack = noop) => {
         r.automation.applyEvent(event);
@@ -351,14 +395,14 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'dev:simulate',
       asHost((r, { type }: { type: CricketEvent['type'] }, ack: Ack = noop) => {
         ack({ ok: true, event: r.simulate(type) });
       }),
     );
 
-    socket.on(
+    on(
       'demo:step',
       asHost((_r, { n = 1 }: { n?: number }, ack: Ack = noop) => {
         hub.demoStep(Math.max(1, Math.min(30, n)));
@@ -366,7 +410,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'commentary:say',
       asHost((r, { text }: { text: string }, ack: Ack = noop) => {
         const t = String(text ?? '').trim().slice(0, 300);
@@ -375,9 +419,83 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
+    /* ---------------- scoring pad (its own link, no studio powers) ---------------- */
+
+    on('score:join', async (req: { studioId?: string; token?: string }, ack: Ack = noop) => {
+      if (joining || data.studioId || data.scoreStudioId) return ack({ ok: false, error: 'Already joined' });
+      joining = true;
+      try {
+        const id = String(req?.studioId ?? '');
+        const r = await studios.load(id);
+        if (!r || !tokenMatches(String(req?.token ?? ''), hashToken(scorerToken(id, r.record.hostTokenHash)))) return ack({ ok: false, error: 'This scoring link is not valid any more. Ask the host for a new one.', fatal: true });
+        if (!socket.connected) return;
+        data.scoreStudioId = id;
+        r.scorers.add(socket.id);
+        await socket.join(r.scoreRoom);
+        ack({ ok: true, view: r.scorerView() });
+      } catch (e) {
+        ack({ ok: false, error: (e as Error).message });
+      } finally {
+        joining = false;
+      }
+    });
+
+    const scoreLimit = rateLimiter(5, 20);
+    const asScorer = (fn: (r: StudioRoom, p: any) => void) => async (p: any, ack: Ack = noop) => {
+      if (typeof ack !== 'function') ack = noop;
+      if (!data.scoreStudioId || !scoreLimit()) return ack({ ok: false, error: data.scoreStudioId ? 'Too fast. Wait a second.' : 'Open the scoring link again' });
+      const r = await studios.load(data.scoreStudioId);
+      if (!r) return ack({ ok: false, error: 'Studio not found' });
+      r.scorers.add(socket.id);
+      try {
+        fn(r, p ?? {});
+        // saved before the phone is told it counted
+        await r.persist();
+        ack({ ok: true, view: r.scorerView() });
+      } catch (e) {
+        ack({ ok: false, error: (e as Error).message, stale: e instanceof StaleScore, view: r.scorerView() });
+      }
+    };
+    on('score:setup', asScorer((r, p) => r.scoring.create(p.setup, p.replace === true)));
+    on('score:act', asScorer((r, p) => r.scoring.act(p.n, p.action)));
+    on('score:undo', asScorer((r, p) => r.scoring.undo(p.n)));
+    on('score:rename', asScorer((r, p) => r.scoring.rename(p.id, p.name)));
+
+    /* ---------------- viewers, clips, replay, alerts, sponsors (host only) ---------------- */
+
+    on('audience:save', asHost((r, p, ack: Ack = noop) => (r.audience.save(p ?? {}), r.commit(), void r.persist(), ack({ ok: true }))));
+    on('audience:feature', asHost((r, p, ack: Ack = noop) => (r.feature(p?.id ?? null), ack({ ok: true }))));
+    on(
+      'poll:set',
+      asHost((r, p, ack: Ack = noop) => {
+        if (p?.do === 'start') r.poll.start(p.options);
+        else if (p?.do === 'close') r.poll.close();
+        else r.poll.clear();
+        r.pollChanged();
+        ack({ ok: true });
+      }),
+    );
+    on('clips:take', asHost(async (r, p, ack: Ack = noop) => ack({ ok: true, clip: await r.clips.take(clampNum(p?.seconds, 5, 55, 20)) })));
+    on('clips:delete', asHost(async (r, p, ack: Ack = noop) => (await r.clips.remove(p?.id), ack({ ok: true }))));
+    on('replay:arm', asHost((r, p, ack: Ack = noop) => (r.armReplay(p?.armed === true, p?.source), ack({ ok: true }))));
+    on('replay:play', asHost((r, p, ack: Ack = noop) => (r.playReplay(clampNum(p?.seconds, 3, 15, 8), clampNum(p?.speed, 0.25, 1, 0.5)), ack({ ok: true }))));
+    on('replay:stop', asHost((r, _p, ack: Ack = noop) => (r.stopReplay(), ack({ ok: true }))));
+    on('alerts:get', asHost((r, _p, ack: Ack = noop) => ack({ ok: true, settings: r.alerts.settings() })));
+    on('alerts:save', asHost(async (r, p, ack: Ack = noop) => {
+      const settings = r.alerts.save(p ?? {});
+      await r.persist();
+      ack({ ok: true, settings });
+    }));
+    const alertTest = rateLimiter(0.1, 3);
+    on('alerts:test', asHost(async (r, _p, ack: Ack = noop) => {
+      if (!alertTest()) return ack({ ok: false, error: 'Wait a few seconds before testing again' });
+      ack({ ok: true, results: await r.alerts.send(`✅ Test alert from CricStudio.\nStudio: ${r.state.name}`) });
+    }));
+    on('sponsors:report', asHost((r, _p, ack: Ack = noop) => ack({ ok: true, days: r.sponsors.report() })));
+
     /* ---------------- participants ---------------- */
 
-    socket.on('participant:update', (patch: Partial<Pick<Participant, 'muted' | 'camOff' | 'screenSharing' | 'name'>>) => {
+    on('participant:update', (patch: Partial<Pick<Participant, 'muted' | 'camOff' | 'screenSharing' | 'name'>>) => {
       const r = room();
       const p = self();
       if (!r || !p || !updateLimit()) return;
@@ -388,7 +506,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       r.commit();
     });
 
-    socket.on('rtc:signal', (msg: { to: string; data: unknown }) => {
+    on('rtc:signal', (msg: { to: string; data: unknown }) => {
       const r = room();
       if (!r || !msg?.to) return;
       const target = io.sockets.sockets.get(msg.to);
@@ -396,7 +514,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       target.emit('rtc:signal', { from: socket.id, data: msg.data });
     });
 
-    socket.on('chat:send', ({ text }: { text: string }) => {
+    on('chat:send', ({ text }: { text: string }) => {
       const r = room();
       if (!r || typeof text !== 'string' || !text.trim() || data.role === 'program' || !chatLimit()) return;
       const msg: ChatMessage = {
@@ -412,9 +530,9 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
     });
 
     let lastCaption = 0;
-    socket.on('captions:text', ({ text, final }: { text: string; final: boolean }) => {
+    on('captions:text', ({ text, final }: { text: string; final: boolean }) => {
       const r = room();
-      if (!r || !text) return;
+      if (!r || !text || !captionLimit()) return;
       const now = Date.now();
       if (!final && now - lastCaption < 250) return;
       lastCaption = now;
@@ -423,7 +541,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
 
     // live captions via a cloud STT engine: the browser sends one spoken phrase (16 kHz mono WAV)
     let sttBusy = false;
-    socket.on('stt:segment', async (audio: ArrayBuffer | Buffer, ack: Ack = noop) => {
+    on('stt:segment', async (audio: ArrayBuffer | Buffer, ack: Ack = noop) => {
       const r = room();
       const me = self();
       if (!r || !me || !r.state.brand.captions || r.state.stt.provider === 'browser') return ack({ ok: false, error: 'Cloud captions off' });
@@ -443,7 +561,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
     });
 
     // Gnani voice for a commentary line (only lines this room actually spoke)
-    socket.on('commentary:tts', async ({ id }: { id: string }, ack: Ack = noop) => {
+    on('commentary:tts', async ({ id }: { id: string }, ack: Ack = noop) => {
       const r = room();
       if (!r || typeof id !== 'string' || !ttsLimit()) return ack({ ok: false });
       const audio = await r.ttsLine(id);
@@ -451,13 +569,13 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
     });
 
     // speech/AI keys + settings go through the host socket so they land on the instance that owns the room
-    socket.on(
+    on(
       'stt:save',
       asHost(async (r, p: Parameters<StudioRoom['setStt']>[0] = {}, ack: Ack = noop) => {
         ack({ ok: true, stt: r.setStt(p ?? {}) });
       }),
     );
-    socket.on(
+    on(
       'stt:test',
       asHost(async (r, p: { provider: CloudStt; key?: string }, ack: Ack = noop) => {
         if (!CLOUD_STT.includes(p?.provider)) return ack({ ok: false, error: 'Unknown provider', ms: 0 });
@@ -465,7 +583,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on(
+    on(
       'commentary:test',
       asHost(async (r, _p: unknown, ack: Ack = noop) => {
         const t = await r.testCommentary();
@@ -473,7 +591,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       }),
     );
 
-    socket.on('livekit:token', async (_: unknown, ack: Ack = noop) => {
+    on('livekit:token', async (_: unknown, ack: Ack = noop) => {
       const r = room();
       if (!r || !livekit.enabled) return ack({ ok: false, error: 'LiveKit disabled' });
       try {
@@ -486,7 +604,7 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
 
     /* ---------------- going live ---------------- */
 
-    socket.on(
+    on(
       'stream:start',
       asHost(async (r, opts: { broadcaster?: 'host' | 'cloud'; programToken?: string } = {}, ack: Ack = noop) => {
         if (livekit.enabled) {
@@ -516,23 +634,23 @@ export function registerSocket(io: Server, studios: StudioManager, hub: MatchHub
       ((r.state.live.broadcaster === 'host' && data.role === 'host') || (r.state.live.broadcaster === 'cloud' && !!data.producer));
 
     /** producer's MediaRecorder (re)started → next chunk is a fresh WebM header */
-    socket.on('ingest:reset', (info?: { mime?: string }) => {
+    on('ingest:reset', (info?: { mime?: string }) => {
       const r = room();
       if (r && isProducer(r)) r.pipeline!.resetIngest(info?.mime);
     });
 
-    socket.on('ingest:chunk', (chunk: ArrayBuffer | Buffer) => {
+    on('ingest:chunk', (chunk: ArrayBuffer | Buffer) => {
       const r = room();
       if (!r || !isProducer(r)) return;
       r.pipeline!.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     });
 
-    socket.on('producer:heartbeat', (h: { fps: number; heapMb: number }) => {
+    on('producer:heartbeat', (h: { fps: number; heapMb: number }) => {
       const r = room();
       if (r && data.producer) r.cloud?.heartbeat({ fps: Number(h?.fps) || 0, heapMb: Number(h?.heapMb) || 0 });
     });
 
-    socket.on(
+    on(
       'stream:stop',
       asHost(async (r, _opts: unknown, ack: Ack = noop) => {
         if (livekit.enabled) await livekit.stopEgress(r.state.id);
