@@ -40,7 +40,7 @@ Production: `npm run build && npm start` serves the UI and API on one port (`:87
 
 ### Going 24/7 in the cloud
 
-1. `docker compose up -d`. The image ships FFmpeg and Chromium. Put `STREAM_KEY_SECRET` in `.env`.
+1. Set it up on a server with your domain and HTTPS: [deploy/SERVER.md](deploy/SERVER.md). The image ships FFmpeg and Chromium.
 2. Open the studio, add your destinations, then go to **Auto Live** and switch on **Auto-pick live matches**.
 3. Click **Start 24/7 cloud stream**. You can now close the browser.
 

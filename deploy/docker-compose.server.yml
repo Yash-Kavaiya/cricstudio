@@ -1,0 +1,46 @@
+# One server with HTTPS: CricStudio (built-in SQLite) behind Caddy, which gets and renews the certificate.
+# Steps are in deploy/SERVER.md. From the repo root, with DOMAIN in .env:
+#   docker compose --env-file .env -f deploy/docker-compose.server.yml up -d --build
+name: cricstudio-server
+
+services:
+  app:
+    build: ..
+    restart: unless-stopped
+    env_file: ../.env
+    environment:
+      # these win over .env, so values copied from .env.example cannot break the container
+      PORT: "8787"
+      DATA_DIR: /data
+      FFMPEG_PATH: ffmpeg
+      PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env, for example studio.example.com}
+      # only Caddy can reach this container (no published port), so its forwarded visitor IPs can be trusted
+      TRUST_PROXY: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    volumes: ["appdata:/data"]
+    stop_grace_period: 15s
+    # headless Chromium (24/7 cloud producer) needs shared memory
+    shm_size: "1gb"
+    deploy:
+      resources:
+        # Docker refuses to start if APP_CPUS is more than the server has
+        limits: { cpus: "${APP_CPUS:-4}", memory: "${APP_MEMORY:-4g}" }
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env, for example studio.example.com}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile.server:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [app]
+
+volumes:
+  appdata:
+  caddy_data:
+  caddy_config:

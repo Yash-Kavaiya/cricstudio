@@ -1,0 +1,4 @@
+# HTTPS for deploy/docker-compose.server.yml. Browsers only allow cameras and mics on HTTPS pages.
+{$DOMAIN} {
+	reverse_proxy app:8787
+}
