@@ -1,9 +1,9 @@
 //! The REST API and static web app, with the same routes and responses as the original.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use axum::Router;
@@ -21,11 +21,15 @@ use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::accounts::{self, Accounts};
 use crate::catalog::PLATFORMS;
+use crate::clips::clips_dir;
 use crate::crypto::{hash_token, mask_key, new_id, new_token, token_matches};
+use crate::net::PerMinute;
 use crate::room::{Services, Studios};
 use crate::speech::{CLOUD_STT, slice_units};
 use crate::store::{DestinationPatch, DestinationRecord, StudioRecord};
@@ -35,6 +39,8 @@ const MAX_UPLOAD: usize = 40 * 1024 * 1024;
 
 static RTMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)^rtmps?://").expect("static regex"));
 static RATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+-][0-9]{1,2}%$").expect("static regex"));
+static STUDIO_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_]+$").expect("static regex"));
+static CLIP_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]+\.mp4$").expect("static regex"));
 static UPLOAD_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").expect("static regex"));
 
 #[derive(Clone)]
@@ -42,19 +48,21 @@ pub struct App {
     pub svc: Arc<Services>,
     pub studios: Arc<Studios>,
     pub started: Instant,
-    tts_hits: Arc<Mutex<HashMap<IpAddr, (u32, f64)>>>,
+    pub accounts: Arc<Accounts>,
+    tts_allowed: Arc<PerMinute>,
+    create_allowed: Arc<PerMinute>,
     has_web: bool,
 }
 
 /// JSON the way `JSON.stringify` writes it.
-fn send<T: Serialize>(status: StatusCode, v: &T) -> Response {
+pub fn send<T: Serialize>(status: StatusCode, v: &T) -> Response {
     match js::stringify(v) {
         Ok(s) => (status, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], s).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-fn ok<T: Serialize>(v: &T) -> Response {
+pub fn ok<T: Serialize>(v: &T) -> Response {
     send(StatusCode::OK, v)
 }
 
@@ -62,7 +70,7 @@ fn err(status: StatusCode, msg: &str) -> Response {
     send(status, &json!({ "error": msg }))
 }
 
-fn internal(e: &anyhow::Error) -> Response {
+pub fn internal(e: &anyhow::Error) -> Response {
     send(
         StatusCode::INTERNAL_SERVER_ERROR,
         &json!({ "statusCode": 500, "error": "Internal Server Error", "message": e.to_string() }),
@@ -85,7 +93,7 @@ async fn host_guard(app: &App, id: &str, headers: &HeaderMap) -> Result<StudioRe
     }
 }
 
-fn json_body(body: &Bytes) -> Result<Value, Response> {
+pub fn json_body(body: &Bytes) -> Result<Value, Response> {
     if body.is_empty() {
         return Ok(Value::Null);
     }
@@ -125,26 +133,14 @@ async fn ready(State(app): State<App>) -> Response {
     send(status, &json!({ "ok": up, "db": db, "redis": redis, "draining": draining }))
 }
 
-async fn tts(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn tts(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let text = js::trim(q.get("text").map_or("", String::as_str)).to_string();
     if text.is_empty() {
         return err(StatusCode::BAD_REQUEST, "text required");
     }
     // ~60 lines a minute per client is plenty for a commentator
-    {
-        let now = now_ms();
-        let mut hits = app.tts_hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let h = hits.entry(addr.ip()).or_insert((0, now));
-        if now - h.1 > 60_000.0 {
-            *h = (0, now);
-        }
-        h.0 += 1;
-        if h.0 > 60 {
-            return err(StatusCode::TOO_MANY_REQUESTS, "slow down");
-        }
-        if hits.len() > 5000 {
-            hits.clear();
-        }
+    if !app.tts_allowed.allow(app.svc.cfg.trust_proxy.client(addr, &headers)) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "slow down");
     }
     let rate = q.get("rate").filter(|r| RATE.is_match(r)).map_or("+4%", String::as_str);
     match app.svc.tts.synth(&text, q.get("voice").map(String::as_str), rate).await {
@@ -169,7 +165,10 @@ async fn match_detail(State(app): State<App>, Path((league, event)): Path<(Strin
     }
 }
 
-async fn create_studio(State(app): State<App>, body: Bytes) -> Response {
+async fn create_studio(State(app): State<App>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    if !app.create_allowed.allow(app.svc.cfg.trust_proxy.client(addr, &headers)) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many new studios. Wait a minute and try again.");
+    }
     let b = match json_body(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -195,7 +194,15 @@ async fn create_studio(State(app): State<App>, body: Bytes) -> Response {
     if let Err(e) = app.svc.repo.create_studio(&rec).await {
         return internal(&e);
     }
-    ok(&json!({ "id": id, "name": name, "hostToken": host, "guestToken": format!("{id}.{guest}"), "programToken": program }))
+    let scorer = app.svc.crypto.scorer_token(&id, &rec.host_token_hash);
+    ok(&json!({
+        "id": id,
+        "name": name,
+        "hostToken": host,
+        "guestToken": format!("{id}.{guest}"),
+        "programToken": program,
+        "scorerToken": format!("{id}.{scorer}"),
+    }))
 }
 
 async fn get_studio(State(app): State<App>, Path(id): Path<String>) -> Response {
@@ -212,7 +219,10 @@ async fn invite(State(app): State<App>, Path(id): Path<String>, headers: HeaderM
         Err(r) => return r,
     };
     match app.svc.crypto.decrypt(&s.guest_token_enc) {
-        Ok(t) => ok(&json!({ "guestToken": format!("{}.{t}", s.id) })),
+        Ok(t) => {
+            let scorer = app.svc.crypto.scorer_token(&s.id, &s.host_token_hash);
+            ok(&json!({ "guestToken": format!("{}.{t}", s.id), "scorerToken": format!("{}.{scorer}", s.id) }))
+        }
         Err(e) => internal(&e),
     }
 }
@@ -410,6 +420,29 @@ async fn serve_upload(State(app): State<App>, Path(file): Path<String>, req: Req
     }
 }
 
+/// Highlight clips: anyone with the file's link can watch it.
+async fn serve_clip(State(app): State<App>, Path((studio, file)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, req: Request) -> Response {
+    if !STUDIO_ID.is_match(&studio) || !CLIP_NAME.is_match(&file) {
+        return err(StatusCode::NOT_FOUND, "Not found");
+    }
+    let p = clips_dir(&app.svc.cfg).join(&studio).join(&file);
+    if !p.is_file() {
+        return err(StatusCode::NOT_FOUND, "This clip was deleted");
+    }
+    let mut res = match ServeFile::new(p).oneshot(req).await {
+        Ok(r) => r.map(Body::new),
+        Err(never) => match never {},
+    };
+    if q.get("download").is_some_and(|d| !d.is_empty()) {
+        let short: String = file.chars().take(6).collect();
+        let kind = if file.ends_with("-v.mp4") { "-vertical" } else { "" };
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"highlight-{short}{kind}.mp4\"")) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    res
+}
+
 /// Static web app with an SPA fallback for client-side routes.
 async fn fallback(State(app): State<App>, req: Request) -> Response {
     let path = req.uri().path().to_string();
@@ -420,8 +453,11 @@ async fn fallback(State(app): State<App>, req: Request) -> Response {
     let dist = app.svc.cfg.web_dist.clone();
     let (parts, body) = req.into_parts();
     let retry = Request::from_parts(parts.clone(), Body::empty());
+    // the web build ships .br and .gz next to each file, so compression costs no CPU at request time
     let served = match ServeDir::new(&dist)
         .append_index_html_on_directories(true)
+        .precompressed_br()
+        .precompressed_gzip()
         .oneshot(Request::from_parts(parts, body))
         .await
     {
@@ -429,19 +465,26 @@ async fn fallback(State(app): State<App>, req: Request) -> Response {
         Err(never) => match never {},
     };
     if served.status() != StatusCode::NOT_FOUND {
-        let mut served = served;
         // Vite puts a content hash in these names, so they never change
-        if path.starts_with("/assets/") && served.status().is_success() {
-            served
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
-        }
-        return served;
+        let hashed = path.starts_with("/assets/");
+        return cached(served, if hashed { "public, max-age=31536000, immutable" } else { "public, max-age=0" });
     }
-    match ServeFile::new(dist.join("index.html")).oneshot(retry).await {
-        Ok(r) => r.map(Body::new),
+    // a missing chunk (an old tab after an update) must be an error, not the HTML page
+    if path.starts_with("/assets/") {
+        return err(StatusCode::NOT_FOUND, "Not found");
+    }
+    let page = ServeFile::new(dist.join("index.html")).precompressed_br().precompressed_gzip();
+    match page.oneshot(retry).await {
+        Ok(r) => cached(r.map(Body::new), "public, max-age=0"),
         Err(never) => match never {},
     }
+}
+
+fn cached(mut res: Response, how: &'static str) -> Response {
+    if res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED {
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(how));
+    }
+    res
 }
 
 pub fn router(svc: Arc<Services>, studios: Arc<Studios>) -> Router {
@@ -450,10 +493,16 @@ pub fn router(svc: Arc<Services>, studios: Arc<Studios>) -> Router {
         svc,
         studios,
         started: Instant::now(),
-        tts_hits: Arc::new(Mutex::new(HashMap::new())),
+        accounts: Accounts::new(),
+        tts_allowed: Arc::new(PerMinute::new(60)),
+        create_allowed: Arc::new(PerMinute::new(30)),
         has_web,
     };
     let music = post(upload_music).layer(DefaultBodyLimit::max(MAX_UPLOAD + 1024 * 1024));
+    // audio and video are compressed already, and players need their size and ranges
+    let compressible = DefaultPredicate::new()
+        .and(NotForContentType::const_new("video/"))
+        .and(NotForContentType::const_new("audio/"));
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
         .allow_methods(AllowMethods::mirror_request())
@@ -473,9 +522,11 @@ pub fn router(svc: Arc<Services>, studios: Arc<Studios>) -> Router {
         .route("/api/studios/{id}/stt/test", post(test_stt))
         .route("/api/studios/{id}/music", music)
         .route("/uploads/{file}", get(serve_upload))
+        .route("/clips/{studio}/{file}", get(serve_clip))
+        .merge(accounts::routes())
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(1_000_000))
-        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(compressible))
         .layer(cors)
         .layer(axum::middleware::map_response(|mut r: Response| async move {
             r.headers_mut()

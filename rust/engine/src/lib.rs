@@ -6,6 +6,7 @@ pub mod demo;
 pub mod detect;
 pub mod facts;
 pub mod js;
+pub mod manual;
 pub mod media;
 pub mod normalize;
 pub mod types;

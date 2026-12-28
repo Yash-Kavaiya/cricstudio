@@ -42,6 +42,15 @@ pub fn collapse_ws(s: &str) -> String {
     out
 }
 
+/// `s.slice(0, n)`, which counts UTF-16 units.
+pub fn slice_units(s: &str, n: usize) -> String {
+    let units: Vec<u16> = s.encode_utf16().take(n + 1).collect();
+    if units.len() <= n {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&units[..n])
+}
+
 /// `String(n)` for a number.
 pub fn num_str(n: f64) -> String {
     if n.is_nan() {

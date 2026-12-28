@@ -54,6 +54,13 @@ pub struct BallBowler {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutBatter {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Ball {
     pub id: String,
@@ -90,10 +97,19 @@ pub struct Ball {
     pub dismissal_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dismissal_type: Option<String>,
+    /// who got out, when it wasn't the batter on strike (run out at the other end)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_batter: Option<OutBatter>,
     pub ts: f64,
 }
 
 impl Ball {
+    /// The batter a wicket sent back.
+    pub fn dismissed(&self) -> Option<&str> {
+        let other = self.out_batter.as_ref().map(|x| x.name.as_str());
+        other.or_else(|| self.batsman.as_ref().map(|x| x.name.as_str()))
+    }
+
     /// Wides and no-balls do not count as a legal delivery.
     pub fn is_legal(&self) -> bool {
         self.kind != "wide" && self.kind != "noball"

@@ -1,13 +1,14 @@
 //! A live studio: state, automation, commentary and the stream, plus the room manager.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cricstudio_engine::facts::{event_facts, match_facts};
 use cricstudio_engine::js::{self, now_iso, now_ms};
+use cricstudio_engine::manual::{ScorerView, is_manual_key, manual_key};
 use cricstudio_engine::media::{cricket_hints, silent_wav};
 use cricstudio_engine::{CricketEvent, DEMO_KEY, MatchDetail, MatchListItem};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
@@ -15,13 +16,17 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use socketioxide::SocketIo;
+use socketioxide::extract::SocketRef;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 
+use crate::alerts::{self, AlertResult, AlertSender, StreamWatch};
+use crate::audience::{self, AudienceEvent, AudienceFeed, AudienceMessage, AudienceWhat, Voters};
 use crate::automation::AutomationEngine;
 use crate::bus::Bus;
 use crate::catalog;
+use crate::clips::{ClipEvent, Clips};
 use crate::cluster::{Cluster, Owner};
 use crate::commentator::{Commentator, Ctx as CommentaryCtx, Speak};
 use crate::config::Config;
@@ -30,9 +35,11 @@ use crate::hub::{MatchHub, MatchUpdate, Subscription};
 use crate::livekit::{EgressState, LiveKit};
 use crate::pipeline::{LivePipeline, PipelineEvent, StreamTarget};
 use crate::producer::{CloudProducer, ProducerEvent, find_chrome};
+use crate::scoring::{ManualScoring, ScoreError, ScoreUpdate};
 use crate::speech::{self, CLOUD_STT, GeminiLine, SttRequest, TtsService, gemini_commentary, gnani_speech, transcribe_with, translate_line};
+use crate::sponsors::SponsorLog;
 use crate::state::{DestinationStatus, LiveStatus, PERSISTED, StudioState, restore_state, spread};
-use crate::store::{Repo, StudioRecord};
+use crate::store::{Repo, StudioKeys, StudioRecord};
 
 /// Outgoing socket messages, delivered strictly in the order they were produced.
 pub enum Out {
@@ -148,6 +155,21 @@ pub struct Inner {
     log_flushing: bool,
     log_writes: u64,
     timers: Vec<AbortHandle>,
+    /// phones on the scoring pad: they are not participants, but they keep the room open
+    pub scorers: HashSet<String>,
+    scoring: ManualScoring,
+    pub sponsors: SponsorLog,
+    sponsors_saved_at: f64,
+    pub alerts: AlertSender,
+    audience: AudienceFeed,
+    voters: Voters,
+    poll_dirty: bool,
+    pub audience_log: VecDeque<AudienceMessage>,
+    /// sent to the host once a second, however busy the chat is
+    audience_out: VecDeque<AudienceMessage>,
+    feature_timer: Option<AbortHandle>,
+    replay_timer: Option<AbortHandle>,
+    replay_seq: f64,
 }
 
 impl Inner {
@@ -164,8 +186,16 @@ impl Inner {
         self.pipeline.as_ref().is_some_and(LivePipeline::running)
     }
 
-    pub fn keep_alive(&self) -> bool {
-        self.is_live() || self.state.want_live
+    pub fn on_air(&self) -> bool {
+        self.is_live() || self.egress.is_some()
+    }
+
+    fn scoring_on_air(&self) -> bool {
+        self.state.match_key.as_deref() == Some(manual_key(&self.state.id).as_str())
+    }
+
+    pub fn scorer_view(&self) -> ScorerView {
+        self.scoring.view(&self.state.name, self.scoring_on_air())
     }
 
     fn commentary(&mut self, f: impl FnOnce(&mut Commentator, &CommentaryCtx<'_>) -> Option<Speak>) -> Option<Speak> {
@@ -231,7 +261,8 @@ fn match_rank(m: &MatchListItem) -> i32 {
 pub struct Room {
     pub id: String,
     pub room_name: String,
-    pub record: StudioRecord,
+    keys: Mutex<StudioKeys>,
+    pub clips: Arc<Clips>,
     pub svc: Arc<Services>,
     inner: Mutex<Inner>,
     /// one save at a time, so an older snapshot never overwrites a newer one
@@ -239,60 +270,96 @@ pub struct Room {
     /// starting and stopping the stream never interleave
     live_gate: tokio::sync::Mutex<()>,
     me: Weak<Room>,
+    loaded: Instant,
 }
 
 impl Room {
     pub fn new(record: StudioRecord, svc: Arc<Services>) -> Arc<Self> {
-        let (state, stt_keys) = restore_state(&record, &svc.cfg.tts_voice);
+        let (mut state, stt_keys, saved) = restore_state(&record, &svc.cfg.tts_voice);
+        let scoring = ManualScoring::new(&state.id, &saved["manual"]);
+        state.manual_match = scoring.title();
         let id = state.id.clone();
         let initial_match = record.match_key.clone();
-        let room = Arc::new_cyclic(|me| Self {
-            room_name: format!("studio:{id}"),
-            id,
-            record,
-            svc,
-            me: me.clone(),
-            save_gate: tokio::sync::Mutex::default(),
-            live_gate: tokio::sync::Mutex::default(),
-            inner: Mutex::new(Inner {
-                state,
-                automation: AutomationEngine::default(),
-                commentator: Commentator::default(),
-                chat: Vec::new(),
-                pipeline: None,
-                pipeline_gen: 0,
-                cloud: None,
-                producer_id: None,
-                host_left: None,
-                match_sub: None,
-                latest: None,
-                emit_queued: false,
-                persist_task: None,
-                persist_due_by: 0.0,
-                saved: None,
-                saved_match: initial_match.clone(),
-                evicted: false,
-                lease: None,
-                egress: None,
-                post_since: 0.0,
-                stt_keys,
-                gemini_down_until: 0.0,
-                gnani_down_until: 0.0,
-                lines: VecDeque::new(),
-                log_buf: Vec::new(),
-                log_flushing: false,
-                log_writes: 0,
-                timers: Vec::new(),
-            }),
+        let room = Arc::new_cyclic(|me: &Weak<Self>| {
+            let (to_clips, to_audience) = (me.clone(), me.clone());
+            let audience = AudienceFeed::new(&saved["audience"], audience::Endpoints::default(), svc.http.clone(), move |e| {
+                if let Some(r) = to_audience.upgrade() {
+                    r.on_audience(e);
+                }
+            });
+            state.audience = audience.status.clone();
+            Self {
+                room_name: format!("studio:{id}"),
+                id,
+                keys: Mutex::new(record.keys()),
+                clips: Clips::new(&svc.cfg, &record.id, move |e| {
+                    let Some(r) = to_clips.upgrade() else { return };
+                    match e {
+                        ClipEvent::Changed(list) => r.emit_host(&r.lock(), "clips:list", list),
+                        ClipEvent::Log(line) => r.log_to_host(line),
+                    }
+                }),
+                svc,
+                me: me.clone(),
+                loaded: Instant::now(),
+                save_gate: tokio::sync::Mutex::default(),
+                live_gate: tokio::sync::Mutex::default(),
+                inner: Mutex::new(Inner {
+                    state,
+                    automation: AutomationEngine::default(),
+                    commentator: Commentator::default(),
+                    chat: Vec::new(),
+                    pipeline: None,
+                    pipeline_gen: 0,
+                    cloud: None,
+                    producer_id: None,
+                    host_left: None,
+                    match_sub: None,
+                    latest: None,
+                    emit_queued: false,
+                    persist_task: None,
+                    persist_due_by: 0.0,
+                    saved: None,
+                    saved_match: initial_match.clone(),
+                    evicted: false,
+                    lease: None,
+                    egress: None,
+                    post_since: 0.0,
+                    stt_keys,
+                    gemini_down_until: 0.0,
+                    gnani_down_until: 0.0,
+                    lines: VecDeque::new(),
+                    log_buf: Vec::new(),
+                    log_flushing: false,
+                    log_writes: 0,
+                    timers: Vec::new(),
+                    scorers: HashSet::new(),
+                    scoring,
+                    sponsors: SponsorLog::new(&saved["sponsorLog"]),
+                    sponsors_saved_at: 0.0,
+                    alerts: AlertSender::new(&saved["alerts"]),
+                    audience,
+                    voters: Voters::default(),
+                    poll_dirty: false,
+                    audience_log: VecDeque::new(),
+                    audience_out: VecDeque::new(),
+                    feature_timer: None,
+                    replay_timer: None,
+                    replay_seq: now_ms(),
+                }),
+            }
         });
         let timers = vec![
             Self::every(&room, Duration::from_millis(500), |r| async move { r.automation_tick() }),
             Self::every(&room, Duration::from_secs(3), |r| async move { r.chatter() }),
             Self::every(&room, Duration::from_secs(60), |r| async move { r.auto_match(false).await }),
+            Self::every(&room, Duration::from_secs(1), |r| async move { r.every_second() }),
         ];
         {
             let mut g = room.lock();
             g.timers = timers;
+            g.audience.start(&room.svc.crypto);
+            g.state.audience = g.audience.status.clone();
             if let Some(k) = initial_match {
                 room.set_match_locked(&mut g, Some(k));
             }
@@ -337,6 +404,39 @@ impl Room {
         if let Ok(v) = serde_json::to_value(data) {
             self.svc.out.send(&self.id, Out::To(sid.to_string(), event.to_string(), v));
         }
+    }
+
+    fn emit_host(&self, g: &Inner, event: &str, data: impl Serialize) {
+        if let Some(h) = g.state.host() {
+            self.emit_to(&h.id, event, data);
+        }
+    }
+
+    pub fn keys(&self) -> StudioKeys {
+        self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Someone was removed from the team: old links stop working and whoever used them is
+    /// disconnected.
+    pub fn replace_keys(&self, k: StudioKeys) {
+        *self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = k;
+        for s in self.sockets() {
+            let _ = s.disconnect();
+        }
+    }
+
+    /// Everyone connected: people, program pages and scoring phones.
+    fn sockets(&self) -> Vec<SocketRef> {
+        let g = self.lock();
+        let ids = g.state.participants.iter().map(|p| &p.id).chain(&g.scorers);
+        ids.filter_map(|id| self.svc.io.get_socket(id.parse().ok()?)).collect()
+    }
+
+    /// Going live, live, or streaming through LiveKit. `wantLive` alone is not enough: the database
+    /// remembers it, and the resume loop or the returning host loads the room again.
+    fn keep_alive(&self) -> bool {
+        let g = self.lock();
+        g.on_air() || (self.svc.livekit.is_some() && g.state.want_live) || self.live_gate.try_lock().is_err()
     }
 
     /* ---------------- state sync ---------------- */
@@ -411,6 +511,12 @@ impl Room {
                 }
             }
             out.insert("sttKeys".into(), Value::Object(g.stt_keys.clone()));
+            if let Some(m) = &g.scoring.game {
+                out.insert("manual".into(), serde_json::to_value(m).unwrap_or(Value::Null));
+            }
+            out.insert("sponsorLog".into(), json!(g.sponsors.report()));
+            out.insert("alerts".into(), json!(g.alerts));
+            out.insert("audience".into(), g.audience.saved());
             let Ok(settings) = js::stringify(&out) else { return };
             let name = g.state.name.clone();
             let same = g.saved.as_ref().is_some_and(|(s, n)| *s == settings && *n == name);
@@ -471,6 +577,10 @@ impl Room {
     /* ---------------- match ---------------- */
 
     pub fn set_match_locked(&self, g: &mut Inner, key: Option<String>) {
+        // a hand-scored match only exists inside its own studio
+        let ours = manual_key(&self.id);
+        let key = key.filter(|k| !is_manual_key(k) || (*k == ours && g.scoring.game.is_some()));
+        let was_scoring = g.scoring_on_air();
         if let Some((sub, task)) = g.match_sub.take() {
             drop(sub);
             task.abort();
@@ -479,7 +589,13 @@ impl Room {
         g.post_since = 0.0;
         g.state.match_key.clone_from(&key);
         g.automation.refresh_playlist();
-        if let Some(k) = &key {
+        if key.as_ref() == Some(&ours) {
+            if let Some(detail) = g.scoring.detail() {
+                for s in self.on_match(g, &MatchUpdate { detail, events: Vec::new() }, true) {
+                    self.say(s);
+                }
+            }
+        } else if let Some(k) = &key {
             let (tx, mut rx) = unbounded_channel::<MatchUpdate>();
             let sub = self.svc.hub.subscribe(k, tx);
             let weak = self.me.clone();
@@ -487,11 +603,17 @@ impl Room {
                 let mut first = true;
                 while let Some(u) = rx.recv().await {
                     let Some(r) = weak.upgrade() else { break };
-                    r.on_update(u, first);
+                    let speak = r.on_match(&mut r.lock(), &u, first);
+                    for s in speak {
+                        r.say(s);
+                    }
                     first = false;
                 }
             });
             g.match_sub = Some((sub, task.abort_handle()));
+        }
+        if was_scoring != g.scoring_on_air() {
+            self.emit_scorers(g);
         }
         if key != g.saved_match {
             self.persist_soon();
@@ -499,11 +621,46 @@ impl Room {
         self.commit(g);
     }
 
-    fn on_update(&self, u: MatchUpdate, first: bool) {
+    pub fn score_room(&self) -> String {
+        format!("score:{}", self.id)
+    }
+
+    fn emit_scorers(&self, g: &Inner) {
+        self.svc
+            .out
+            .send(&self.id, Out::Room(self.score_room(), "score:view".into(), json!(g.scorer_view())));
+    }
+
+    /// Run a change to the hand-scored match and put its result on the show.
+    pub fn score(&self, change: impl FnOnce(&mut ManualScoring) -> Result<ScoreUpdate, ScoreError>) -> Result<(), ScoreError> {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        let u = change(&mut g.scoring)?;
+        g.state.manual_match = g.scoring.title();
+        if g.scoring_on_air() {
+            if u.undone {
+                g.automation.drop_overlays(&mut g.state);
+                self.clips.cancel();
+            }
+            let update = MatchUpdate {
+                detail: u.detail,
+                events: u.events,
+            };
+            for s in self.on_match(g, &update, false) {
+                self.say(s);
+            }
+        } else if g.state.match_key.is_none() {
+            self.set_match_locked(g, Some(manual_key(&self.id))); // nothing else is on: show it
+        }
+        self.commit(g);
+        self.emit_scorers(g);
+        Ok(())
+    }
+
+    /// Shows a new state of the match; returns what the commentator has to say about it.
+    fn on_match(&self, g: &mut Inner, u: &MatchUpdate, first: bool) -> Vec<Speak> {
         let mut speak = Vec::new();
         {
-            let mut guard = self.lock();
-            let g = &mut *guard;
             g.latest = Some(u.detail.clone());
             self.svc.out.send(&self.id, Out::Match(self.room_name.clone(), u.detail.clone()));
             if first && g.state.ap_bool("enabled") {
@@ -525,18 +682,20 @@ impl Room {
                     }
                 }
                 speak.extend(g.commentary(|c, cx| c.on_events(&u.events, cx)));
+                if g.is_live() && g.state.auto_clips {
+                    self.clips.on_events(&u.events);
+                }
             }
         }
-        for s in speak {
-            self.say(s);
-        }
+        speak
     }
 
     /// 24/7: keep a live match on air; fall back to the demo replay when nothing is live.
     pub async fn auto_match(&self, force: bool) {
         {
             let mut g = self.lock();
-            if !g.state.ap_bool("enabled") || !g.state.ap_bool("autoMatch") {
+            // someone is scoring this match by hand: only the host switches away from it
+            if !g.state.ap_bool("enabled") || !g.state.ap_bool("autoMatch") || g.scoring_on_air() {
                 return;
             }
             let now = now_ms();
@@ -557,7 +716,7 @@ impl Room {
         let key = best.map_or_else(|| DEMO_KEY.to_string(), |b| format!("{}:{}", b.league_id, b.id));
         let changed = {
             let mut g = self.lock();
-            let changed = g.state.match_key.as_deref() != Some(key.as_str());
+            let changed = g.state.match_key.as_deref() != Some(key.as_str()) && !g.scoring_on_air();
             if changed {
                 self.set_match_locked(&mut g, Some(key));
             }
@@ -907,22 +1066,23 @@ impl Room {
     }
 
     pub async fn load_targets(&self) -> anyhow::Result<Vec<StreamTarget>> {
-        self.svc
-            .repo
-            .list_destinations(&self.id)
-            .await?
-            .into_iter()
-            .filter(|d| d.enabled)
-            .map(|d| {
-                Ok(StreamTarget {
-                    key: self.svc.crypto.decrypt(&d.key_enc)?,
-                    id: d.id,
-                    platform: d.platform,
-                    name: d.name,
-                    url: d.url,
-                })
-            })
-            .collect()
+        let all = self.svc.repo.list_destinations(&self.id).await?;
+        let mut targets = Vec::new();
+        for d in all.into_iter().filter(|d| d.enabled) {
+            // STREAM_KEY_SECRET changed since this key was saved: the other platforms can still go live
+            let Ok(key) = self.svc.crypto.decrypt(&d.key_enc) else {
+                self.log_to_host(format!("[{}] skipped: its saved stream key can't be read. Enter the key again.", d.name));
+                continue;
+            };
+            targets.push(StreamTarget {
+                key,
+                id: d.id,
+                platform: d.platform,
+                name: d.name,
+                url: d.url,
+            });
+        }
+        Ok(targets)
     }
 
     pub async fn start_live(&self, broadcaster: &str) -> Result<(), String> {
@@ -948,7 +1108,7 @@ impl Room {
             Err(e) => tracing::warn!("[studio] going live without the shared lease, Redis is unreachable: {e}"),
         }
         let (tx, mut rx) = unbounded_channel();
-        let pipeline = LivePipeline::start(cfg, targets, broadcaster, tx);
+        let pipeline = LivePipeline::start(cfg, targets, broadcaster, self.clips.ring.clone(), tx);
         let generation = {
             let mut g = self.lock();
             g.pipeline_gen += 1;
@@ -965,9 +1125,10 @@ impl Room {
         let (weak, name) = (self.me.clone(), broadcaster.to_string());
         tokio::spawn(async move {
             let mut last_logged = String::new();
+            let mut watch = StreamWatch::default();
             while let Some(ev) = rx.recv().await {
                 let Some(r) = weak.upgrade() else { break };
-                r.on_pipeline_event(ev, generation, &name, &mut last_logged);
+                r.on_pipeline_event(ev, generation, &name, &mut last_logged, &mut watch);
             }
         });
         if broadcaster == "cloud" {
@@ -1119,7 +1280,7 @@ impl Room {
         Ok(())
     }
 
-    fn on_pipeline_event(&self, ev: PipelineEvent, generation: u64, broadcaster: &str, last_logged: &mut String) {
+    fn on_pipeline_event(&self, ev: PipelineEvent, generation: u64, broadcaster: &str, last_logged: &mut String, watch: &mut StreamWatch) {
         match ev {
             PipelineEvent::Status(s) => {
                 let mut guard = self.lock();
@@ -1147,6 +1308,11 @@ impl Room {
                     let fps = s.fps.map_or_else(|| "-".to_string(), js::num_str);
                     let speed = s.speed.map_or_else(|| "-".to_string(), js::num_str);
                     self.stream_log(g, format!("status {}{err} · fps={fps} speed={speed} · {}", s.state, d.join(", ")));
+                }
+                if g.alerts.enabled() {
+                    for text in watch.check(&s, now_ms()) {
+                        self.alert(text);
+                    }
                 }
                 let keep = g.state.live.broadcaster.clone().unwrap_or_else(|| broadcaster.to_string());
                 g.state.live = s;
@@ -1264,6 +1430,7 @@ impl Room {
             let g = &mut *guard;
             self.stream_log(g, "stop requested (End broadcast)".into());
             g.state.want_live = false;
+            self.clips.flush(); // a clip still waiting for its last seconds gets what there is
             g.stop_encoders();
             g.state.live.state = "idle".into();
             g.state.live.started_at = None;
@@ -1352,6 +1519,175 @@ impl Room {
                 if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open(&file).await {
                     let _ = f.write_all(chunk.as_bytes()).await;
                 }
+            }
+        });
+    }
+
+    /* ---------------- viewers, replay, alerts ---------------- */
+
+    fn on_audience(&self, e: AudienceEvent) {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        if !g.audience.current(&e) {
+            return; // from a connection that has been replaced
+        }
+        match e.what {
+            AudienceWhat::Message(m, voter) => {
+                if let Some(p) = &mut g.state.poll
+                    && g.voters.vote(p, &voter, &m.text)
+                {
+                    g.poll_dirty = true;
+                }
+                g.audience_log.push_back(m.clone());
+                if g.audience_log.len() > 100 {
+                    g.audience_log.pop_front();
+                }
+                g.audience_out.push_back(m);
+                if g.audience_out.len() > 60 {
+                    g.audience_out.pop_front();
+                }
+            }
+            change => {
+                if g.audience.note(e.platform, change) {
+                    g.state.audience = g.audience.status.clone();
+                    self.commit_with(g, false);
+                }
+            }
+        }
+    }
+
+    pub fn save_audience(&self, p: &Value) -> Result<(), String> {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        g.audience.save(p, &self.svc.crypto)?;
+        g.state.audience = g.audience.status.clone();
+        self.commit(g);
+        self.persist_soon();
+        Ok(())
+    }
+
+    fn every_second(&self) {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        let now = now_ms();
+        g.sponsors.tick(&g.state, g.state.live.state == "live", now);
+        if g.sponsors.dirty && now - g.sponsors_saved_at > 15_000.0 {
+            g.sponsors.dirty = false;
+            g.sponsors_saved_at = now;
+            self.persist_soon();
+        }
+        if !g.audience_out.is_empty() {
+            let batch = std::mem::take(&mut g.audience_out);
+            self.emit_host(g, "audience:msgs", batch);
+        }
+        if g.poll_dirty {
+            g.poll_dirty = false;
+            self.commit(g);
+        }
+    }
+
+    pub fn set_poll(&self, p: &Value) -> Result<(), String> {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        match p["do"].as_str() {
+            Some("start") => g.state.poll = Some(g.voters.start(&p["options"])?),
+            Some("close") => {
+                if let Some(p) = &mut g.state.poll {
+                    p.open = false;
+                }
+            }
+            _ => {
+                g.voters.clear();
+                g.state.poll = None;
+            }
+        }
+        g.poll_dirty = false;
+        self.commit(g);
+        Ok(())
+    }
+
+    fn after(&self, wait: Duration, f: impl FnOnce(&Room) + Send + 'static) -> AbortHandle {
+        let weak = self.me.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(r) = weak.upgrade() {
+                f(&r);
+            }
+        })
+        .abort_handle()
+    }
+
+    /// Put one viewer comment on screen for a while (None takes it off).
+    pub fn feature(&self, id: Option<&str>) -> Result<(), String> {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        let m = match id {
+            None => Value::Null,
+            Some(id) => json!(g.audience_log.iter().find(|m| m.id == id).ok_or("That comment is no longer available")?),
+        };
+        if let Some(t) = g.feature_timer.take() {
+            t.abort();
+        }
+        if !m.is_null() {
+            g.feature_timer = Some(self.after(Duration::from_secs(12), |r| drop(r.feature(None))));
+        }
+        g.state.featured = Some(m);
+        self.commit(g);
+        Ok(())
+    }
+
+    fn end_replay(&self, g: &mut Inner) {
+        if let Some(t) = g.replay_timer.take() {
+            t.abort();
+        }
+        if !g.state.replay["playing"].is_null() {
+            g.state.replay["playing"] = Value::Null;
+            self.commit(g);
+        }
+    }
+
+    pub fn stop_replay(&self) {
+        self.end_replay(&mut self.lock());
+    }
+
+    pub fn arm_replay(&self, armed: bool, source: &Value) {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        self.end_replay(g);
+        let source = source.as_str().filter(|id| g.state.participants.iter().any(|p| p.id == *id));
+        g.state.replay = json!({ "armed": armed, "source": source, "playing": null });
+        self.commit(g);
+    }
+
+    pub fn play_replay(&self, seconds: f64, speed: f64) -> Result<(), String> {
+        let mut guard = self.lock();
+        let g = &mut *guard;
+        if g.state.replay["armed"] != Value::Bool(true) {
+            return Err("Turn on instant replay first".into());
+        }
+        self.end_replay(g);
+        g.replay_seq += 1.0;
+        g.state.replay["playing"] = json!({ "seq": g.replay_seq, "startedAt": now_ms(), "seconds": seconds, "speed": speed });
+        let wait = Duration::from_secs_f64(seconds / speed + 0.7);
+        g.replay_timer = Some(self.after(wait, Self::stop_replay));
+        self.commit(g);
+        Ok(())
+    }
+
+    pub async fn send_alert(&self, text: &str) -> Vec<AlertResult> {
+        let (sender, name) = {
+            let g = self.lock();
+            (g.alerts.clone(), g.state.name.clone())
+        };
+        let text = format!("{text}\nStudio: {name}");
+        sender.send(&self.svc.http, &self.svc.crypto, &alerts::Endpoints::default(), &text).await
+    }
+
+    fn alert(&self, text: String) {
+        let Some(me) = self.me.upgrade() else { return };
+        tokio::spawn(async move {
+            for r in me.send_alert(&text).await.into_iter().filter(|r| !r.ok) {
+                me.log_to_host(format!("{} alert not sent: {}", r.channel, r.error.unwrap_or_default()));
             }
         });
     }
@@ -1583,6 +1919,10 @@ impl Room {
         if let Some((_, watch)) = g.egress.take() {
             watch.abort(); // the egress itself runs in LiveKit and carries on
         }
+        for t in [g.feature_timer.take(), g.replay_timer.take()].into_iter().flatten() {
+            t.abort();
+        }
+        g.audience.stop();
         g.stop_encoders();
     }
 }
@@ -1671,6 +2011,15 @@ pub struct Studios {
     loading: [tokio::sync::Mutex<()>; 32],
 }
 
+/// Nobody is connected and nothing is running: the room can be put away.
+fn idle(r: &Room) -> bool {
+    let empty = {
+        let g = r.lock();
+        g.state.participants.is_empty() && g.scorers.is_empty()
+    };
+    empty && !r.keep_alive() && !r.clips.busy()
+}
+
 impl Studios {
     pub fn new(svc: Arc<Services>) -> Arc<Self> {
         Arc::new(Self {
@@ -1707,10 +2056,6 @@ impl Studios {
 
     pub async fn maybe_unload(&self, id: &str) {
         let Some(room) = self.get(id) else { return };
-        let idle = |r: &Room| {
-            let g = r.lock();
-            g.state.participants.is_empty() && !g.keep_alive()
-        };
         if !idle(&room) {
             return;
         }
@@ -1743,18 +2088,28 @@ impl Studios {
     /// reconnect, which routes them to the new owner.
     pub async fn evict(&self, id: &str) {
         let Some(room) = self.rooms().remove(id) else { return };
-        let sockets: Vec<String> = {
-            let mut g = room.lock();
-            g.evicted = true;
-            g.state.participants.iter().map(|p| p.id.clone()).collect()
-        };
+        room.lock().evicted = true;
+        let sockets = room.sockets();
         room.shut();
         room.release_lease().await;
-        for sid in sockets {
-            if let Some(s) = sid.parse().ok().and_then(|sid| self.svc.io.get_socket(sid)) {
-                let _ = s.emit("studio:moved", &());
-                s.close_connection();
-            }
+        for s in sockets {
+            let _ = s.emit("studio:moved", &());
+            s.close_connection();
+        }
+    }
+
+    /// Rooms opened without a socket (HTTP calls, failed resumes) have no disconnect to put them away.
+    pub async fn sweep(&self) {
+        let ids: Vec<String> = {
+            let rooms = self.rooms();
+            rooms
+                .iter()
+                .filter(|(_, r)| r.loaded.elapsed().as_secs() >= 60)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in ids {
+            self.maybe_unload(&id).await;
         }
     }
 

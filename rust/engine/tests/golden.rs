@@ -227,3 +227,60 @@ fn pure_functions_match_original() {
     assert!(total > 500);
     assert!(bad.is_empty(), "{} of {total} differ:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
 }
+
+#[test]
+fn manual_scoring_matches_original() {
+    use cricstudio_engine::manual::*;
+    let text = fs::read_to_string(root().join("rust/engine/tests/golden/manual.jsonl")).expect("manual cases");
+    let sha = |v: &Value| {
+        let s = stringify(&canon(v)).expect("serialise");
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .take(10)
+            .fold(String::new(), |out, b| out + &format!("{b:02x}"))
+    };
+    let mut steps = 0;
+    for line in text.lines() {
+        let case: Value = serde_json::from_str(line).expect("case");
+        match s(&case["kind"]) {
+            "setup" => {
+                let got = match parse_setup(&case["input"]) {
+                    Ok(v) => json!({"ok": v}),
+                    Err(e) => json!({"error": e}),
+                };
+                assert_eq!(stringify(&got).unwrap(), stringify(&case["out"]).unwrap(), "{}", case["input"]);
+            }
+            "vote" => {
+                let options: Vec<String> = serde_json::from_value(case["options"].clone()).unwrap();
+                assert_eq!(json!(parse_vote(s(&case["text"]), &options)), case["out"], "{}", case["text"]);
+            }
+            _ => {
+                let mut m = ManualMatch {
+                    setup: parse_setup(&case["input"]).unwrap(),
+                    actions: Vec::new(),
+                    created_at: 1.0,
+                };
+                let mut det = EventDetector::new("manual:s");
+                det.prime(&[], "pre");
+                for (n, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+                    let at = format!("action {n} {}", step["a"]);
+                    let r = apply_action(&mut m, &step["a"], 1000.0 + n as f64);
+                    assert_eq!(r.err().as_deref(), step["error"].as_str(), "{at}");
+                    let view = scorer_view("s", "Studio", Some(&m), true, 0.0);
+                    let view = serde_json::to_value(&view).unwrap();
+                    assert_eq!(sha(&view), s(&step["view"]), "{at}: {view}");
+                    let now = replay_manual(&m).unwrap();
+                    let events = serde_json::to_value(det.process(&now.balls, now.state, 5.0)).unwrap();
+                    assert_eq!(sha(&events), s(&step["events"]), "{at}: {events}");
+                    steps += 1;
+                }
+                // saved matches move between the two servers, so they must read each other's files
+                let theirs: ManualMatch = serde_json::from_value(case["saved"].clone()).unwrap();
+                assert_eq!(theirs, m);
+                let ours = canon(&serde_json::to_value(&m).unwrap());
+                assert_eq!(stringify(&ours).unwrap(), stringify(&canon(&case["saved"])).unwrap());
+            }
+        }
+    }
+    assert!(steps > 500, "only {steps} actions checked");
+}

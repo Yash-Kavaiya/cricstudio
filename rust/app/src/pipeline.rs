@@ -16,11 +16,13 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::clips::{SharedRing, lock_ring};
 use crate::config::Config;
 use crate::state::{DestinationStatus, LiveStatus};
 
 const MAX_RELAY_BACKLOG: usize = 12 * 1024 * 1024;
 const MAX_ENCODER_BACKLOG: usize = 24 * 1024 * 1024;
+const ENCODER_BACKOFF: u64 = 800;
 
 static PROGRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"frame=\s*([0-9]+)\s+fps=\s*([0-9.]+)").expect("static regex"));
 static SPEED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"speed=\s*([0-9.]+)x").expect("static regex"));
@@ -232,6 +234,12 @@ struct Worker {
     started_at: f64,
     last_ingest: f64,
     last_output: f64,
+    /// when output became due: an encoder start, or the feed coming back
+    output_clock: f64,
+    enc_started: f64,
+    enc_backoff: u64,
+    /// the last minute of the finished stream, for highlight clips
+    ring: SharedRing,
     enc_tail: Vec<String>,
     encoder_restarts: u32,
     enc_bytes: usize,
@@ -268,6 +276,9 @@ impl Worker {
         self.enc_gen += 1;
         self.enc_bytes = 0;
         self.awaiting_header = true;
+        self.output_clock = now_ms();
+        self.enc_started = self.output_clock;
+        lock_ring(&self.ring).reset();
         match start(&self.cfg.ffmpeg_path, &args, Kind::Encoder(self.enc_gen), &self.tx) {
             Ok(p) => self.encoder = Some(p),
             Err(e) => {
@@ -300,6 +311,7 @@ impl Worker {
             return;
         }
         self.last_output = now_ms();
+        lock_ring(&self.ring).push(buf.clone(), self.last_output);
         for i in 0..self.relays.len() {
             let Some(p) = &self.relays[i].proc else { continue };
             if p.feed.backlog() > MAX_RELAY_BACKLOG {
@@ -322,7 +334,7 @@ impl Worker {
         if let Some(fps) = progress.filter(|_| !self.stopped()) {
             self.status.fps = Some(fps);
             self.status.speed = speed;
-            if self.status.state == "starting" || self.status.state == "reconnecting" {
+            if self.status.state != "live" {
                 self.status.state = "live".into();
                 self.status.error = None;
                 self.status.started_at.get_or_insert_with(now_ms);
@@ -349,9 +361,19 @@ impl Worker {
             .map_or_else(String::new, |l| format!(". {l}"));
         self.status.error = Some(crate::speech::slice_units(&format!("{why}{err}"), 300));
         self.emit_status(true);
+        self.respawn_encoder_later();
+    }
+
+    /// Quick after a one-off crash, slower when the encoder keeps dying.
+    fn respawn_encoder_later(&mut self) {
+        if now_ms() - self.enc_started > 30_000.0 {
+            self.enc_backoff = ENCODER_BACKOFF;
+        }
+        let wait = Duration::from_millis(self.enc_backoff);
+        self.enc_backoff = (self.enc_backoff * 2).min(10_000);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            tokio::time::sleep(wait).await;
             let _ = tx.send(Msg::RespawnEncoder);
         });
     }
@@ -428,7 +450,11 @@ impl Worker {
         if self.stopped() {
             return;
         }
-        self.last_ingest = now_ms();
+        let now = now_ms();
+        if now - self.last_ingest > 3000.0 {
+            self.output_clock = now; // the encoder had nothing to work on until now
+        }
+        self.last_ingest = now;
         self.bytes_in += chunk.len() as u64;
         // mid-stream bytes would crash a fresh encoder: wait for a header
         if self.encoder.is_none() || self.awaiting_header {
@@ -456,8 +482,7 @@ impl Worker {
             self.emit_status(true);
         }
         if now - self.last_ingest < 3000.0
-            && self.last_output != 0.0
-            && now - self.last_output > 15_000.0
+            && now - self.last_output.max(self.output_clock) > 15_000.0
             && let Some(e) = &self.encoder
         {
             e.kill.notify_one();
@@ -512,10 +537,14 @@ impl Worker {
                 Msg::Line(Kind::Relay(i, g), l) => self.on_relay_line(i, g, l),
                 Msg::Exit(Kind::Encoder(g), why) => self.on_encoder_exit(g, why),
                 Msg::Exit(Kind::Relay(i, g), _) => self.on_relay_exit(i, g),
-                Msg::SpawnFailed(Kind::Encoder(_), e) => {
+                Msg::SpawnFailed(Kind::Encoder(g), e) => {
+                    if g != self.enc_gen {
+                        continue;
+                    }
                     self.status.error = Some(format!("ffmpeg failed to start: {e}"));
                     self.status.state = "error".into();
                     self.emit_status(true);
+                    self.respawn_encoder_later();
                 }
                 Msg::SpawnFailed(Kind::Relay(i, g), e) => {
                     push_tail(&mut self.relays[i].tail, format!("failed to start ffmpeg: {e}"), 12);
@@ -543,7 +572,7 @@ pub struct LivePipeline {
 }
 
 impl LivePipeline {
-    pub fn start(cfg: Arc<Config>, targets: Vec<StreamTarget>, broadcaster: &str, events: UnboundedSender<PipelineEvent>) -> Self {
+    pub fn start(cfg: Arc<Config>, targets: Vec<StreamTarget>, broadcaster: &str, ring: SharedRing, events: UnboundedSender<PipelineEvent>) -> Self {
         let (tx, rx) = unbounded_channel();
         let running = Arc::new(AtomicBool::new(true));
         let destinations = targets
@@ -588,6 +617,10 @@ impl LivePipeline {
             started_at: now,
             last_ingest: now,
             last_output: 0.0,
+            output_clock: now,
+            enc_started: now,
+            enc_backoff: ENCODER_BACKOFF,
+            ring,
             enc_tail: Vec::new(),
             encoder_restarts: 0,
             enc_bytes: 0,

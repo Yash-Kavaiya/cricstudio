@@ -105,7 +105,14 @@ impl EventDetector {
                 "six" => events.push(make("SIX", Some(b), "SIX!".into(), Some(b.short.clone()), bat_name.clone(), None)),
                 "out" => {
                     let sub = b.dismissal_text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| b.short.clone());
-                    events.push(make("WICKET", Some(b), "WICKET!".into(), Some(sub), bat_name.clone(), Some(b.innings_wickets)));
+                    events.push(make(
+                        "WICKET",
+                        Some(b),
+                        "WICKET!".into(),
+                        Some(sub),
+                        b.dismissed().map(str::to_string),
+                        Some(b.innings_wickets),
+                    ));
                 }
                 "wide" => events.push(make("WIDE", Some(b), "Wide".into(), Some(b.short.clone()), None, None)),
                 "noball" => events.push(make("NOBALL", Some(b), "No Ball — Free Hit!".into(), Some(b.short.clone()), None, None)),

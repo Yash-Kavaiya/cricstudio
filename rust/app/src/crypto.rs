@@ -9,6 +9,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -16,6 +17,7 @@ use subtle::ConstantTimeEq;
 #[derive(Clone)]
 pub struct Crypto {
     cipher: Aes256Gcm,
+    key: [u8; 32],
     /// Shared by servers with the same STREAM_KEY_SECRET; proves a forwarded request is ours.
     pub cluster_token: String,
 }
@@ -33,8 +35,23 @@ impl Crypto {
         scrypt::scrypt(secret.as_bytes(), b"cricstudio-stream-keys", &params, &mut key).map_err(|e| anyhow!("scrypt: {e}"))?;
         Ok(Self {
             cipher: Aes256Gcm::new(&key.into()),
+            key,
             cluster_token: hex(&Sha256::new().chain_update(b"cricstudio-cluster").chain_update(key).finalize()),
         })
+    }
+
+    /// Proves that a link or token was made by this server (or one sharing its secret).
+    pub fn sign(&self, msg: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC takes keys of any length");
+        mac.update(msg.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    /// Scoring link: derived from the host key, so replacing that key also cancels the scoring link.
+    pub fn scorer_token(&self, studio: &str, host_token_hash: &str) -> String {
+        let mut t = self.sign(&format!("scorer|{studio}|{host_token_hash}"));
+        t.truncate(24);
+        t
     }
 
     pub fn encrypt(&self, plain: &str) -> anyhow::Result<String> {
@@ -74,7 +91,7 @@ impl Crypto {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

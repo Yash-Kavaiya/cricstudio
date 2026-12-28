@@ -17,9 +17,11 @@ services:
       DATA_DIR: /data
       REDIS_URL: redis://redis:6379
       DATABASE_URL: postgres://cric:cric@postgres:5432/cricstudio
+      # only Caddy can reach the servers; trust it to say who the visitor is, or all share one rate limit
+      TRUST_PROXY: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
       # every server must have the same one
       STREAM_KEY_SECRET: ${STREAM_KEY_SECRET:?set STREAM_KEY_SECRET in .env}
-    # shared by all servers, so an uploaded track plays from any of them
+    # shared by all servers, so uploaded tracks and clips play from any of them
     volumes: ["appdata:/data"]
     depends_on: [redis, postgres]
     stop_grace_period: 15s

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use rand::Rng;
 
+use crate::net::TrustProxy;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
@@ -44,6 +46,9 @@ pub struct Config {
     pub tts_voice: String,
     pub worker_secret: String,
     pub production: bool,
+    /// reverse proxies whose X-Forwarded-For header is believed
+    pub trust_proxy: TrustProxy,
+    pub clip_keep_days: f64,
 }
 
 fn var(k: &str) -> Option<String> {
@@ -123,6 +128,8 @@ impl Config {
             tts_voice: or("TTS_VOICE", "en-IN-PrabhatNeural"),
             worker_secret: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
             production: var("NODE_ENV").as_deref() == Some("production"),
+            trust_proxy: TrustProxy::parse(&or("TRUST_PROXY", ""))?,
+            clip_keep_days: int("CLIP_KEEP_DAYS", 30.0),
         })
     }
 

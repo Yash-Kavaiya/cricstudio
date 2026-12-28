@@ -23,6 +23,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::copy_bidirectional;
 
 use crate::bus::Bus;
+use crate::clips::clips_dir;
 use crate::config::Config;
 use crate::room::Studios;
 
@@ -76,13 +77,21 @@ fn studio_of(uri: &Uri) -> Option<&str> {
         uri.query()?.split('&').find_map(|kv| kv.strip_prefix("studio="))?
     } else {
         let (id, rest) = path.strip_prefix("/api/studios/")?.split_once('/')?;
-        if !rest.starts_with("stt") {
+        // removing someone from the team replaces the keys of the live room
+        if !rest.starts_with("stt") && !rest.starts_with("team/") {
             return None;
         }
         id
     };
     let ok = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     ok.then_some(id)
+}
+
+/// A highlight clip is on the disk of the server that made it: usually the owner of its studio.
+fn clip_of(uri: &Uri) -> Option<(&str, &str)> {
+    let (studio, file) = uri.path().strip_prefix("/clips/")?.split_once('/')?;
+    let plain = |s: &str| !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && !s.contains("..");
+    (plain(studio) && plain(file)).then_some((studio, file))
 }
 
 fn key(studio: &str) -> String {
@@ -239,13 +248,24 @@ pub async fn route(State(studios): State<Arc<Studios>>, req: Request, next: Next
     if !cluster.bus.shared() {
         return next.run(req).await;
     }
+    let forwarded = req.headers().get(FORWARDED) == Some(&cluster.secret);
+    if let Some((id, file)) = clip_of(req.uri()) {
+        let here = clips_dir(&studios.svc.cfg).join(id).join(file).is_file();
+        if !here
+            && !forwarded
+            && let Ok(Some(owner)) = cluster.bus.get(&key(id)).await
+            && owner != cluster.me
+        {
+            return cluster.forward(req, &owner).await;
+        }
+        return next.run(req).await;
+    }
     let Some(id) = studio_of(req.uri()).map(str::to_string) else {
         return next.run(req).await;
     };
     if cluster.draining() {
         return unavailable();
     }
-    let forwarded = req.headers().get(FORWARDED) == Some(&cluster.secret);
     // unknown ids must not create leases
     if studios.get(&id).is_none() && matches!(studios.svc.repo.get_studio(&id).await, Ok(None)) {
         return next.run(req).await;
@@ -270,9 +290,13 @@ mod tests {
     fn finds_the_studio_of_a_request() {
         assert_eq!(id("/socket.io/?EIO=4&studio=ab12&transport=websocket").as_deref(), Some("ab12"));
         assert_eq!(id("/api/studios/ab12/stt/test").as_deref(), Some("ab12"));
+        assert_eq!(id("/api/studios/ab12/team/u1").as_deref(), Some("ab12"));
+        assert_eq!(id("/api/studios/ab12/team"), None);
         assert_eq!(id("/api/studios/ab12/destinations"), None);
         assert_eq!(id("/socket.io/?EIO=4"), None);
         assert_eq!(id("/socket.io/?studio=../x"), None);
         assert_eq!(id("/socket.io/?studio="), None);
+        assert_eq!(clip_of(&"/clips/ab12/x-v.mp4".parse().unwrap()), Some(("ab12", "x-v.mp4")));
+        assert_eq!(clip_of(&"/clips/../x.mp4".parse().unwrap()), None);
     }
 }

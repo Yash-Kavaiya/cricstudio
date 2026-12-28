@@ -28,15 +28,17 @@ const EDGE_ORIGIN: &str = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold";
 const TTS_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 /// JavaScript `slice(0, n)` on UTF-16 units.
-pub fn slice_units(s: &str, n: usize) -> String {
-    let units: Vec<u16> = s.encode_utf16().take(n + 1).collect();
-    if units.len() <= n {
-        return s.to_string();
-    }
-    String::from_utf16_lossy(&units[..n])
-}
+pub use cricstudio_engine::js::slice_units;
 
 /// JavaScript `slice(-n)` on UTF-16 units.
+/// An HTTP client for tests, which do not run `main`'s TLS setup.
+#[cfg(test)]
+pub fn test_http() -> reqwest::Client {
+    #[expect(deprecated, reason = "same provider as main")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
 pub fn slice_last_units(s: &str, n: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().collect();
     if units.len() <= n {
