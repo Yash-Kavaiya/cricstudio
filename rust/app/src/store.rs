@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use cricstudio_engine::js;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use redis::aio::ConnectionManager;
 use redis::cmd;
@@ -56,6 +57,57 @@ pub struct DestinationPatch {
     pub enabled: Option<bool>,
 }
 
+/// Everything that opens a studio; replaced together when someone leaves the team.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioKeys {
+    pub host_token_hash: String,
+    pub guest_token_hash: String,
+    pub program_token_hash: String,
+    pub guest_token_enc: String,
+}
+
+impl StudioRecord {
+    pub fn keys(&self) -> StudioKeys {
+        StudioKeys {
+            host_token_hash: self.host_token_hash.clone(),
+            guest_token_hash: self.guest_token_hash.clone(),
+            program_token_hash: self.program_token_hash.clone(),
+            guest_token_enc: self.guest_token_enc.clone(),
+        }
+    }
+
+    pub fn set_keys(&mut self, k: StudioKeys) {
+        self.host_token_hash = k.host_token_hash;
+        self.guest_token_hash = k.guest_token_hash;
+        self.program_token_hash = k.program_token_hash;
+        self.guest_token_enc = k.guest_token_enc;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRecord {
+    pub id: String,
+    /// lower case
+    pub email: String,
+    pub name: String,
+    pub pass_hash: String,
+    pub recovery_hash: String,
+    pub created_at: i64,
+}
+
+/// A studio in someone's account, with its (encrypted) host and program links.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberRecord {
+    pub studio_id: String,
+    pub user_id: String,
+    pub role: String,
+    pub keys_enc: String,
+    pub created_at: i64,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS studios (
   id TEXT PRIMARY KEY,
@@ -79,6 +131,29 @@ CREATE TABLE IF NOT EXISTS destinations (
   created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS destinations_studio ON destinations(studio_id);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  pass_hash TEXT NOT NULL,
+  recovery_hash TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS studio_members (
+  studio_id TEXT NOT NULL REFERENCES studios(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  keys_enc TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  PRIMARY KEY (studio_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS members_user ON studio_members(user_id);
 ";
 
 const LIVE_SQL: &str = "SELECT id FROM studios WHERE want_live = 1";
@@ -112,6 +187,27 @@ fn dest_from_row(r: &Row<'_>) -> rusqlite::Result<DestinationRecord> {
         url: r.get("url")?,
         key_enc: r.get("key_enc")?,
         enabled: r.get::<_, i64>("enabled")? != 0,
+        created_at: r.get("created_at")?,
+    })
+}
+
+fn user_from_row(r: &Row<'_>) -> rusqlite::Result<UserRecord> {
+    Ok(UserRecord {
+        id: r.get("id")?,
+        email: r.get("email")?,
+        name: r.get("name")?,
+        pass_hash: r.get("pass_hash")?,
+        recovery_hash: r.get("recovery_hash")?,
+        created_at: r.get("created_at")?,
+    })
+}
+
+fn member_from_row(r: &Row<'_>) -> rusqlite::Result<MemberRecord> {
+    Ok(MemberRecord {
+        studio_id: r.get("studio_id")?,
+        user_id: r.get("user_id")?,
+        role: r.get("role")?,
+        keys_enc: r.get("keys_enc")?,
         created_at: r.get("created_at")?,
     })
 }
@@ -194,6 +290,65 @@ impl Repo {
 
     pub async fn delete_destination(&self, id: &str, studio_id: &str) -> anyhow::Result<()> {
         on!(self, r => r.delete_destination(id, studio_id))
+    }
+
+    pub async fn set_studio_keys(&self, id: &str, k: &StudioKeys) -> anyhow::Result<()> {
+        on!(self, r => r.set_studio_keys(id, k))
+    }
+
+    /// False when the email already has an account.
+    pub async fn create_user(&self, u: &UserRecord) -> anyhow::Result<bool> {
+        on!(self, r => r.create_user(u))
+    }
+
+    pub async fn get_user(&self, id: &str) -> anyhow::Result<Option<UserRecord>> {
+        on!(self, r => r.get_user(id))
+    }
+
+    pub async fn get_user_by_email(&self, email: &str) -> anyhow::Result<Option<UserRecord>> {
+        on!(self, r => r.get_user_by_email(email))
+    }
+
+    pub async fn set_password(&self, user: &str, pass_hash: &str, recovery_hash: &str) -> anyhow::Result<()> {
+        on!(self, r => r.set_password(user, pass_hash, recovery_hash))
+    }
+
+    pub async fn create_session(&self, hash: &str, user: &str, expires_at: i64) -> anyhow::Result<()> {
+        on!(self, r => r.create_session(hash, user, expires_at))
+    }
+
+    /// The signed-in user's id.
+    pub async fn get_session(&self, hash: &str, now: i64) -> anyhow::Result<Option<String>> {
+        on!(self, r => r.get_session(hash, now))
+    }
+
+    pub async fn delete_session(&self, hash: &str) -> anyhow::Result<()> {
+        on!(self, r => r.delete_session(hash))
+    }
+
+    pub async fn delete_user_sessions(&self, user: &str) -> anyhow::Result<()> {
+        on!(self, r => r.delete_user_sessions(user))
+    }
+
+    /// Add someone to a studio, or replace their role and keys.
+    pub async fn put_member(&self, m: &MemberRecord) -> anyhow::Result<()> {
+        on!(self, r => r.put_member(m))
+    }
+
+    pub async fn get_member(&self, studio: &str, user: &str) -> anyhow::Result<Option<MemberRecord>> {
+        on!(self, r => r.get_member(studio, user))
+    }
+
+    pub async fn list_members(&self, studio: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        on!(self, r => r.list_members(studio))
+    }
+
+    pub async fn list_memberships(&self, user: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        on!(self, r => r.list_memberships(user))
+    }
+
+    pub async fn delete_member(&self, studio: &str, user: &str) -> anyhow::Result<()> {
+        on!(self, r => r.delete_member(studio, user))
     }
 }
 
@@ -324,6 +479,119 @@ impl Sqlite {
         })
         .await
     }
+
+    /// Run one statement; returns how many rows changed.
+    async fn exec<const N: usize>(&self, sql: &'static str, args: [&str; N]) -> anyhow::Result<usize> {
+        let args = args.map(str::to_string);
+        self.run(move |db| db.prepare_cached(sql)?.execute(rusqlite::params_from_iter(args))).await
+    }
+
+    async fn rows<T: Send + 'static, const N: usize>(
+        &self,
+        sql: &'static str,
+        args: [&str; N],
+        read: fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> anyhow::Result<Vec<T>> {
+        let args = args.map(str::to_string);
+        self.run(move |db| db.prepare_cached(sql)?.query_map(rusqlite::params_from_iter(args), read)?.collect())
+            .await
+    }
+
+    async fn set_studio_keys(&self, id: &str, k: &StudioKeys) -> anyhow::Result<()> {
+        self.exec(
+            "UPDATE studios SET host_token_hash=?, guest_token_hash=?, program_token_hash=?, guest_token_enc=? WHERE id=?",
+            [&k.host_token_hash, &k.guest_token_hash, &k.program_token_hash, &k.guest_token_enc, id],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn create_user(&self, u: &UserRecord) -> anyhow::Result<bool> {
+        let u = u.clone();
+        self.run(move |db| {
+            db.prepare_cached("INSERT INTO users (id,email,name,pass_hash,recovery_hash,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING")?
+                .execute(params![u.id, u.email, u.name, u.pass_hash, u.recovery_hash, u.created_at])
+                .map(|n| n > 0)
+        })
+        .await
+    }
+
+    async fn get_user(&self, id: &str) -> anyhow::Result<Option<UserRecord>> {
+        Ok(self.rows("SELECT * FROM users WHERE id = ?", [id], user_from_row).await?.pop())
+    }
+
+    async fn get_user_by_email(&self, email: &str) -> anyhow::Result<Option<UserRecord>> {
+        Ok(self.rows("SELECT * FROM users WHERE email = ?", [email], user_from_row).await?.pop())
+    }
+
+    async fn set_password(&self, user: &str, pass_hash: &str, recovery_hash: &str) -> anyhow::Result<()> {
+        self.exec("UPDATE users SET pass_hash=?, recovery_hash=? WHERE id=?", [pass_hash, recovery_hash, user])
+            .await
+            .map(drop)
+    }
+
+    async fn create_session(&self, hash: &str, user: &str, expires_at: i64) -> anyhow::Result<()> {
+        let (hash, user) = (hash.to_string(), user.to_string());
+        self.run(move |db| {
+            db.prepare_cached("DELETE FROM sessions WHERE expires_at < ?")?.execute([js::now_ms() as i64])?;
+            db.prepare_cached("INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)")?
+                .execute(params![hash, user, expires_at])
+                .map(drop)
+        })
+        .await
+    }
+
+    async fn get_session(&self, hash: &str, now: i64) -> anyhow::Result<Option<String>> {
+        let hash = hash.to_string();
+        self.run(move |db| {
+            db.prepare_cached("SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?")?
+                .query_row(params![hash, now], |r| r.get(0))
+                .optional()
+        })
+        .await
+    }
+
+    async fn delete_session(&self, hash: &str) -> anyhow::Result<()> {
+        self.exec("DELETE FROM sessions WHERE token_hash = ?", [hash]).await.map(drop)
+    }
+
+    async fn delete_user_sessions(&self, user: &str) -> anyhow::Result<()> {
+        self.exec("DELETE FROM sessions WHERE user_id = ?", [user]).await.map(drop)
+    }
+
+    async fn put_member(&self, m: &MemberRecord) -> anyhow::Result<()> {
+        let m = m.clone();
+        self.run(move |db| {
+            db.prepare_cached(
+                "INSERT INTO studio_members (studio_id,user_id,role,keys_enc,created_at) VALUES (?,?,?,?,?)
+                 ON CONFLICT (studio_id,user_id) DO UPDATE SET role = excluded.role, keys_enc = excluded.keys_enc",
+            )?
+            .execute(params![m.studio_id, m.user_id, m.role, m.keys_enc, m.created_at])
+            .map(drop)
+        })
+        .await
+    }
+
+    async fn get_member(&self, studio: &str, user: &str) -> anyhow::Result<Option<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE studio_id = ? AND user_id = ?";
+        Ok(self.rows(sql, [studio, user], member_from_row).await?.pop())
+    }
+
+    async fn list_members(&self, studio: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE studio_id = ? ORDER BY created_at";
+        self.rows(sql, [studio], member_from_row).await
+    }
+
+    async fn list_memberships(&self, user: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE user_id = ? ORDER BY created_at";
+        self.rows(sql, [user], member_from_row).await
+    }
+
+    async fn delete_member(&self, studio: &str, user: &str) -> anyhow::Result<()> {
+        self.exec("DELETE FROM studio_members WHERE studio_id = ? AND user_id = ?", [studio, user])
+            .await
+            .map(drop)
+    }
 }
 
 /* ---------------- Postgres ---------------- */
@@ -357,6 +625,27 @@ fn pg_dest(r: &tokio_postgres::Row) -> Result<DestinationRecord, tokio_postgres:
         url: r.try_get("url")?,
         key_enc: r.try_get("key_enc")?,
         enabled: r.try_get::<_, i32>("enabled")? != 0,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn pg_user(r: &tokio_postgres::Row) -> Result<UserRecord, tokio_postgres::Error> {
+    Ok(UserRecord {
+        id: r.try_get("id")?,
+        email: r.try_get("email")?,
+        name: r.try_get("name")?,
+        pass_hash: r.try_get("pass_hash")?,
+        recovery_hash: r.try_get("recovery_hash")?,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn pg_member(r: &tokio_postgres::Row) -> Result<MemberRecord, tokio_postgres::Error> {
+    Ok(MemberRecord {
+        studio_id: r.try_get("studio_id")?,
+        user_id: r.try_get("user_id")?,
+        role: r.try_get("role")?,
+        keys_enc: r.try_get("keys_enc")?,
         created_at: r.try_get("created_at")?,
     })
 }
@@ -548,6 +837,120 @@ impl Postgres {
         .await
         .map(drop)
     }
+
+    /// A statement whose parameters are all text.
+    async fn texts<const N: usize>(&self, sql: &str, args: [&str; N]) -> anyhow::Result<Vec<tokio_postgres::Row>> {
+        let args: Vec<Param<'_>> = args.iter().map(|a| (a as &(dyn ToSql + Sync), Type::TEXT)).collect();
+        self.query(sql, &args).await
+    }
+
+    async fn set_studio_keys(&self, id: &str, k: &StudioKeys) -> anyhow::Result<()> {
+        self.texts(
+            "UPDATE studios SET host_token_hash=$1, guest_token_hash=$2, program_token_hash=$3, guest_token_enc=$4 WHERE id=$5",
+            [&k.host_token_hash, &k.guest_token_hash, &k.program_token_hash, &k.guest_token_enc, id],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn create_user(&self, u: &UserRecord) -> anyhow::Result<bool> {
+        self.query(
+            "INSERT INTO users (id,email,name,pass_hash,recovery_hash,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            &[
+                (&u.id, Type::TEXT),
+                (&u.email, Type::TEXT),
+                (&u.name, Type::TEXT),
+                (&u.pass_hash, Type::TEXT),
+                (&u.recovery_hash, Type::TEXT),
+                (&u.created_at, Type::INT8),
+            ],
+        )
+        .await?;
+        // the row count would mislead when the insert was repeated after a dropped connection
+        Ok(self.get_user_by_email(&u.email).await?.is_some_and(|x| x.id == u.id))
+    }
+
+    async fn get_user(&self, id: &str) -> anyhow::Result<Option<UserRecord>> {
+        let rows = self.texts("SELECT * FROM users WHERE id = $1", [id]).await?;
+        Ok(rows.first().map(pg_user).transpose()?)
+    }
+
+    async fn get_user_by_email(&self, email: &str) -> anyhow::Result<Option<UserRecord>> {
+        let rows = self.texts("SELECT * FROM users WHERE email = $1", [email]).await?;
+        Ok(rows.first().map(pg_user).transpose()?)
+    }
+
+    async fn set_password(&self, user: &str, pass_hash: &str, recovery_hash: &str) -> anyhow::Result<()> {
+        self.texts("UPDATE users SET pass_hash=$1, recovery_hash=$2 WHERE id=$3", [pass_hash, recovery_hash, user])
+            .await
+            .map(drop)
+    }
+
+    async fn create_session(&self, hash: &str, user: &str, expires_at: i64) -> anyhow::Result<()> {
+        self.query("DELETE FROM sessions WHERE expires_at < $1", &[(&(js::now_ms() as i64), Type::INT8)])
+            .await?;
+        self.query(
+            "INSERT INTO sessions (token_hash,user_id,expires_at) VALUES ($1,$2,$3) ON CONFLICT (token_hash) DO NOTHING",
+            &[(&hash, Type::TEXT), (&user, Type::TEXT), (&expires_at, Type::INT8)],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn get_session(&self, hash: &str, now: i64) -> anyhow::Result<Option<String>> {
+        let rows = self
+            .query(
+                "SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > $2",
+                &[(&hash, Type::TEXT), (&now, Type::INT8)],
+            )
+            .await?;
+        Ok(rows.first().map(|r| r.try_get(0)).transpose()?)
+    }
+
+    async fn delete_session(&self, hash: &str) -> anyhow::Result<()> {
+        self.texts("DELETE FROM sessions WHERE token_hash = $1", [hash]).await.map(drop)
+    }
+
+    async fn delete_user_sessions(&self, user: &str) -> anyhow::Result<()> {
+        self.texts("DELETE FROM sessions WHERE user_id = $1", [user]).await.map(drop)
+    }
+
+    async fn put_member(&self, m: &MemberRecord) -> anyhow::Result<()> {
+        self.query(
+            "INSERT INTO studio_members (studio_id,user_id,role,keys_enc,created_at) VALUES ($1,$2,$3,$4,$5)
+             ON CONFLICT (studio_id,user_id) DO UPDATE SET role = excluded.role, keys_enc = excluded.keys_enc",
+            &[
+                (&m.studio_id, Type::TEXT),
+                (&m.user_id, Type::TEXT),
+                (&m.role, Type::TEXT),
+                (&m.keys_enc, Type::TEXT),
+                (&m.created_at, Type::INT8),
+            ],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn get_member(&self, studio: &str, user: &str) -> anyhow::Result<Option<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE studio_id = $1 AND user_id = $2";
+        Ok(self.texts(sql, [studio, user]).await?.first().map(pg_member).transpose()?)
+    }
+
+    async fn list_members(&self, studio: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE studio_id = $1 ORDER BY created_at";
+        Ok(self.texts(sql, [studio]).await?.iter().map(pg_member).collect::<Result<_, _>>()?)
+    }
+
+    async fn list_memberships(&self, user: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let sql = "SELECT * FROM studio_members WHERE user_id = $1 ORDER BY created_at";
+        Ok(self.texts(sql, [user]).await?.iter().map(pg_member).collect::<Result<_, _>>()?)
+    }
+
+    async fn delete_member(&self, studio: &str, user: &str) -> anyhow::Result<()> {
+        self.texts("DELETE FROM studio_members WHERE studio_id = $1 AND user_id = $2", [studio, user])
+            .await
+            .map(drop)
+    }
 }
 
 /* ---------------- Redis ---------------- */
@@ -575,12 +978,40 @@ fn dests_key(studio: &str) -> String {
     format!("cs:dests:{studio}")
 }
 
+fn user_key(id: &str) -> String {
+    format!("cs:user:{id}")
+}
+
+fn email_key(email: &str) -> String {
+    format!("cs:user-email:{email}")
+}
+
+fn session_key(hash: &str) -> String {
+    format!("cs:session:{hash}")
+}
+
+fn user_sessions_key(user: &str) -> String {
+    format!("cs:user-sessions:{user}")
+}
+
+fn members_key(studio: &str) -> String {
+    format!("cs:members:{studio}")
+}
+
+fn user_studios_key(user: &str) -> String {
+    format!("cs:user-studios:{user}")
+}
+
 impl RedisStore {
     async fn merge(&self, id: &str, patch: serde_json::Value, live: &str) -> anyhow::Result<()> {
+        self.merge_record(&studio_key(id), patch, live, id).await
+    }
+
+    async fn merge_record(&self, key: &str, patch: serde_json::Value, live: &str, id: &str) -> anyhow::Result<()> {
         cmd("EVAL")
             .arg(MERGE_STUDIO)
             .arg(2)
-            .arg(studio_key(id))
+            .arg(key)
             .arg(LIVE_SET)
             .arg(patch.to_string())
             .arg(live)
@@ -650,6 +1081,110 @@ impl RedisStore {
     async fn delete_destination(&self, id: &str, studio_id: &str) -> anyhow::Result<()> {
         cmd("HDEL").arg(dests_key(studio_id)).arg(id).query_async::<()>(&mut self.con.clone()).await?;
         Ok(())
+    }
+
+    async fn run<T: redis::FromRedisValue>(&self, c: &redis::Cmd) -> anyhow::Result<T> {
+        Ok(c.query_async(&mut self.con.clone()).await?)
+    }
+
+    async fn set_studio_keys(&self, id: &str, k: &StudioKeys) -> anyhow::Result<()> {
+        self.merge(id, serde_json::to_value(k)?, "").await
+    }
+
+    async fn create_user(&self, u: &UserRecord) -> anyhow::Result<bool> {
+        self.run::<()>(cmd("SET").arg(user_key(&u.id)).arg(serde_json::to_string(u)?)).await?;
+        // whoever claims the email first has it
+        let won: Option<String> = self.run(cmd("SET").arg(email_key(&u.email)).arg(&u.id).arg("NX")).await?;
+        if won.is_none() {
+            self.run::<()>(cmd("DEL").arg(user_key(&u.id))).await?;
+        }
+        Ok(won.is_some())
+    }
+
+    async fn get_user(&self, id: &str) -> anyhow::Result<Option<UserRecord>> {
+        let raw: Option<String> = self.run(cmd("GET").arg(user_key(id))).await?;
+        Ok(raw.map(|r| serde_json::from_str(&r)).transpose()?)
+    }
+
+    async fn get_user_by_email(&self, email: &str) -> anyhow::Result<Option<UserRecord>> {
+        let id: Option<String> = self.run(cmd("GET").arg(email_key(email))).await?;
+        match id {
+            Some(id) => self.get_user(&id).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn set_password(&self, user: &str, pass_hash: &str, recovery_hash: &str) -> anyhow::Result<()> {
+        let patch = json!({ "passHash": pass_hash, "recoveryHash": recovery_hash });
+        self.merge_record(&user_key(user), patch, "", user).await
+    }
+
+    async fn create_session(&self, hash: &str, user: &str, expires_at: i64) -> anyhow::Result<()> {
+        // listed first: a session that exists must always be found by "sign out everywhere"
+        self.run::<()>(cmd("SADD").arg(user_sessions_key(user)).arg(hash)).await?;
+        self.run(cmd("SET").arg(session_key(hash)).arg(user).arg("PXAT").arg(expires_at)).await
+    }
+
+    /// Redis removes expired sessions itself.
+    async fn get_session(&self, hash: &str, _now: i64) -> anyhow::Result<Option<String>> {
+        self.run(cmd("GET").arg(session_key(hash))).await
+    }
+
+    async fn delete_session(&self, hash: &str) -> anyhow::Result<()> {
+        let user: Option<String> = self.run(cmd("GET").arg(session_key(hash))).await?;
+        self.run::<()>(cmd("DEL").arg(session_key(hash))).await?;
+        if let Some(u) = user {
+            self.run::<()>(cmd("SREM").arg(user_sessions_key(&u)).arg(hash)).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_user_sessions(&self, user: &str) -> anyhow::Result<()> {
+        let all: Vec<String> = self.run(cmd("SMEMBERS").arg(user_sessions_key(user))).await?;
+        let mut del = cmd("DEL");
+        for h in &all {
+            del.arg(session_key(h));
+        }
+        self.run(del.arg(user_sessions_key(user))).await
+    }
+
+    async fn put_member(&self, m: &MemberRecord) -> anyhow::Result<()> {
+        let mut p = redis::pipe();
+        p.atomic()
+            .cmd("HSET")
+            .arg(members_key(&m.studio_id))
+            .arg(&m.user_id)
+            .arg(serde_json::to_string(m)?)
+            .ignore();
+        p.cmd("SADD").arg(user_studios_key(&m.user_id)).arg(&m.studio_id).ignore();
+        Ok(p.query_async(&mut self.con.clone()).await?)
+    }
+
+    async fn get_member(&self, studio: &str, user: &str) -> anyhow::Result<Option<MemberRecord>> {
+        let raw: Option<String> = self.run(cmd("HGET").arg(members_key(studio)).arg(user)).await?;
+        Ok(raw.map(|r| serde_json::from_str(&r)).transpose()?)
+    }
+
+    async fn list_members(&self, studio: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let raw: Vec<String> = self.run(cmd("HVALS").arg(members_key(studio))).await?;
+        let mut all: Vec<MemberRecord> = raw.iter().map(|r| serde_json::from_str(r)).collect::<Result<_, _>>()?;
+        all.sort_by_key(|m| m.created_at);
+        Ok(all)
+    }
+
+    async fn list_memberships(&self, user: &str) -> anyhow::Result<Vec<MemberRecord>> {
+        let ids: Vec<String> = self.run(cmd("SMEMBERS").arg(user_studios_key(user))).await?;
+        let found = futures_util::future::try_join_all(ids.iter().map(|id| self.get_member(id, user))).await?;
+        let mut all: Vec<MemberRecord> = found.into_iter().flatten().collect();
+        all.sort_by_key(|m| m.created_at);
+        Ok(all)
+    }
+
+    async fn delete_member(&self, studio: &str, user: &str) -> anyhow::Result<()> {
+        let mut p = redis::pipe();
+        p.atomic().cmd("HDEL").arg(members_key(studio)).arg(user).ignore();
+        p.cmd("SREM").arg(user_studios_key(user)).arg(studio).ignore();
+        Ok(p.query_async(&mut self.con.clone()).await?)
     }
 }
 
@@ -738,6 +1273,77 @@ mod tests {
         repo.delete_destination(&list[0].id, &b).await.unwrap();
         repo.delete_destination(&list[1].id, &a).await.unwrap();
         assert_eq!(repo.list_destinations(&a).await.unwrap().len(), 1);
+        accounts_contract(&repo, &tag, &a, &b).await;
+    }
+
+    async fn accounts_contract(repo: &Repo, tag: &str, a: &str, b: &str) {
+        let keys = StudioKeys {
+            host_token_hash: "h2".into(),
+            guest_token_hash: "g2".into(),
+            program_token_hash: "p2".into(),
+            guest_token_enc: "e2".into(),
+        };
+        let before = repo.get_studio(a).await.unwrap().unwrap();
+        repo.set_studio_keys(a, &keys).await.unwrap();
+        let after = repo.get_studio(a).await.unwrap().unwrap();
+        assert_eq!((after.keys(), after.settings), (keys, before.settings));
+
+        let user = |id: &str, email: &str| UserRecord {
+            id: format!("{id}{tag}"),
+            email: format!("{email}{tag}@x.com"),
+            name: "Asha".into(),
+            pass_hash: "p".into(),
+            recovery_hash: "r".into(),
+            created_at: 1_766_400_000_123,
+        };
+        let u = user("u1", "a");
+        assert!(repo.create_user(&u).await.unwrap());
+        assert!(!repo.create_user(&user("u2", "a")).await.unwrap());
+        assert_eq!(repo.get_user(&user("u2", "a").id).await.unwrap(), None);
+        assert_eq!(repo.get_user_by_email(&u.email).await.unwrap(), Some(u.clone()));
+        repo.set_password(&u.id, "p2", "r2").await.unwrap();
+        let changed = repo.get_user(&u.id).await.unwrap().unwrap();
+        assert_eq!((changed.pass_hash.as_str(), changed.recovery_hash.as_str()), ("p2", "r2"));
+        assert_eq!((changed.name, changed.created_at), (u.name.clone(), u.created_at));
+
+        let now = js::now_ms() as i64;
+        let s = |n: &str| format!("{n}{tag}");
+        for n in ["s1", "s2", "s3"] {
+            repo.create_session(&s(n), &u.id, now + 60_000).await.unwrap();
+        }
+        repo.create_session(&s("old"), &u.id, now - 1000).await.unwrap();
+        assert_eq!(repo.get_session(&s("s1"), now).await.unwrap(), Some(u.id.clone()));
+        assert_eq!(repo.get_session(&s("old"), now).await.unwrap(), None);
+        repo.delete_session(&s("s1")).await.unwrap();
+        assert_eq!(repo.get_session(&s("s1"), now).await.unwrap(), None);
+        repo.delete_user_sessions(&u.id).await.unwrap();
+        assert_eq!(repo.get_session(&s("s3"), now).await.unwrap(), None);
+
+        let v = user("u3", "b");
+        assert!(repo.create_user(&v).await.unwrap());
+        let m = |studio: &str, user: &UserRecord, role: &str, at: i64| MemberRecord {
+            studio_id: studio.into(),
+            user_id: user.id.clone(),
+            role: role.into(),
+            keys_enc: "k".into(),
+            created_at: at,
+        };
+        repo.put_member(&m(a, &v, "producer", 2)).await.unwrap();
+        repo.put_member(&m(a, &u, "owner", 1)).await.unwrap();
+        repo.put_member(&m(b, &v, "owner", 3)).await.unwrap();
+        repo.put_member(&MemberRecord {
+            keys_enc: "k2".into(),
+            ..m(a, &v, "producer", 2)
+        })
+        .await
+        .unwrap();
+        let list = repo.list_members(a).await.unwrap();
+        assert_eq!(list.iter().map(|x| x.keys_enc.as_str()).collect::<Vec<_>>(), ["k", "k2"]);
+        let of_v = repo.list_memberships(&v.id).await.unwrap();
+        assert_eq!(of_v.iter().map(|x| x.studio_id.as_str()).collect::<Vec<_>>(), [a, b]);
+        repo.delete_member(a, &v.id).await.unwrap();
+        assert_eq!(repo.get_member(a, &v.id).await.unwrap(), None);
+        assert_eq!(repo.list_memberships(&v.id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

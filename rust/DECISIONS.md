@@ -46,6 +46,12 @@ Consequences: Do not run Node and Rust servers against the same Redis: Node igno
 Status: accepted (2026-12-22)
 Decision: Rust 1.100.1, pinned in `rust-toolchain.toml`, with the 2024 edition. TLS uses rustls with ring, which builds without CMake or NASM.
 
+## ADR-009: Local scoring, clips, replay, viewer chat, accounts, alerts and sponsor reports
+Status: accepted (2026-12-23)
+Decision: Ported with the same routes, events, messages, saved settings and tables as Node, so accounts, invitations, scoring links and matches made on one server work on the other.
+Where one server owning each studio (ADR-007) matters: removing a team member is handled by the server running the studio, so its open room gets the new keys at once. Clips are served from local disk, or passed on by the owner.
+Not ported: Node's restart after a crashed producer page. Here the missing heartbeats restart the producer.
+
 ## Known differences
 - Events without a payload arrive with `null` instead of no argument. The browser's handlers ignore it.
 - An HTML entity for a lone surrogate code point stays as literal text.
@@ -59,8 +65,11 @@ From the repo root:
 npx tsx rust/golden/record.ts            # re-record the original engine (set DATA_DIR to a temp folder)
 cargo test --manifest-path rust/Cargo.toml --workspace
 cargo build --release --manifest-path rust/Cargo.toml
-bash rust/golden/run-e2e.sh release      # same session against Node and Rust, then compare
+npx tsx rust/golden/record-manual.ts     # re-record the original scoring engine
+bash rust/golden/run-e2e.sh release               # same session against Node and Rust, then compare
+bash rust/golden/run-e2e.sh release e2e-features  # accounts, scoring, clips, replay, polls, alerts
 node rust/golden/cluster.mjs rust/target/release/cricstudio "$TEST_DATABASE_URL"   # two servers, failover
+node rust/golden/cluster.mjs rust/target/release/cricstudio redis   # the same without Postgres, on a stand-in Redis
 # storage tests against real servers (they write test rows):
 TEST_DATABASE_URL=postgres://... TEST_REDIS_URL=redis://... cargo test --manifest-path rust/Cargo.toml -- --ignored
 ```

@@ -9,12 +9,13 @@ use cricstudio_engine::bubbles::{apply_bubble_patch, can_edit_bubble, sanitize_b
 use cricstudio_engine::js::{self, now_ms, to_number};
 use rand::RngExt;
 use serde_json::{Value, json};
-use socketioxide::extract::{AckSender, Data, SocketRef};
+use socketioxide::extract::{AckSender, Data, SocketRef, TryData};
 
 use crate::automation::pick_transition;
 use crate::catalog;
-use crate::crypto::token_matches;
+use crate::crypto::{hash_token, token_matches};
 use crate::room::{Room, Studios};
+use crate::scoring::{ManualScoring, ScoreError, ScoreUpdate};
 use crate::speech::{CLOUD_STT, slice_last_units, slice_units};
 use crate::state::{Participant, spread};
 
@@ -59,6 +60,12 @@ struct SocketData {
     tts: RateLimiter,
     last_caption: f64,
     stt_busy: bool,
+    joining: bool,
+    /// set on the phone scoring pad, which gets no other powers
+    score_studio: Option<String>,
+    caption: RateLimiter,
+    score: RateLimiter,
+    alert_test: RateLimiter,
 }
 
 #[derive(Clone)]
@@ -212,6 +219,9 @@ fn apply_patch(r: &Arc<Room>, patch: &Value) {
         if js::truthy(&patch["brand"]) {
             s.brand = sanitize_brand(&s.brand, &patch["brand"]);
         }
+        if let Some(v) = patch["autoClips"].as_bool() {
+            s.auto_clips = v;
+        }
         if js::truthy(&patch["autopilot"]) {
             let was = s.ap_bool("enabled");
             let ai_sig = |x: &crate::state::StudioState| format!("{:?}|{:?}", x.autopilot["writer"], x.autopilot["voiceEngine"]);
@@ -277,7 +287,10 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
         Ok(None) => return reply(ack, json!({ "ok": false, "error": "Studio not found" })),
         Err(e) => return reply(ack, json!({ "ok": false, "error": e.to_string() })),
     };
-    let rec = &r.record;
+    if !s.connected() {
+        return; // dropped while the studio was loading
+    }
+    let rec = r.keys();
     let cfg = &r.svc.cfg;
     let is_worker = role == "program" && token == cfg.worker_secret;
     let hash = match role.as_str() {
@@ -366,6 +379,12 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
         let _ = s.emit("match:update", &*m);
     }
     let _ = s.emit("chat:history", &chat);
+    if role == "host" {
+        let log = r.lock().audience_log.clone();
+        let _ = s.emit("audience:msgs", &log);
+        let (r, s) = (r.clone(), s.clone());
+        tokio::spawn(async move { drop(s.emit("clips:list", &r.clips.all().await)) });
+    }
     if is_worker {
         r.on_producer_joined(&c.sid);
     }
@@ -376,9 +395,103 @@ async fn join(c: &Conn, s: &SocketRef, req: Value, ack: AckSender) {
     if resume {
         let _ = s.emit("producer:start", &());
     }
+    // dropped while joining: the disconnect may have been handled before there was anyone to remove
+    if !s.connected() {
+        on_disconnect(c, s);
+    }
+}
+
+impl Conn {
+    /// One studio per socket: a second join would leave a ghost participant behind.
+    fn start_joining(&self) -> bool {
+        let mut d = self.d();
+        if d.joining || d.studio_id.is_some() || d.score_studio.is_some() {
+            return false;
+        }
+        d.joining = true;
+        true
+    }
+
+    fn leave_scoring(&self, id: String) {
+        if let Some(r) = self.studios.get(&id) {
+            r.lock().scorers.remove(&self.sid);
+        }
+        self.unload_later(id);
+    }
+
+    fn unload_later(&self, id: String) {
+        let studios = self.studios.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            studios.maybe_unload(&id).await;
+        });
+    }
+}
+
+/// The scoring pad: its own link, and no powers over the studio.
+async fn score_join(c: &Conn, s: &SocketRef, req: Value) -> Value {
+    let id = js::str_of(&req["studioId"]);
+    let r = match c.studios.load(&id).await {
+        Ok(r) => r,
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+    };
+    let token = js::str_of(&req["token"]);
+    let valid = |r: &Arc<Room>| {
+        let want = r.svc.crypto.scorer_token(&id, &r.keys().host_token_hash);
+        token_matches(&token, &hash_token(&want))
+    };
+    let Some(r) = r.filter(valid) else {
+        return json!({ "ok": false, "error": "This scoring link is not valid any more. Ask the host for a new one.", "fatal": true });
+    };
+    c.d().score_studio = Some(id.clone());
+    s.join(r.score_room());
+    let view = {
+        let mut g = r.lock();
+        g.scorers.insert(c.sid.clone());
+        g.scorer_view()
+    };
+    if !s.connected() {
+        c.leave_scoring(id);
+    }
+    json!({ "ok": true, "view": view })
+}
+
+type Scoring = fn(&mut ManualScoring, &Value) -> Result<ScoreUpdate, ScoreError>;
+
+async fn score_change(c: &Conn, s: &SocketRef, p: Value, change: Scoring) -> Value {
+    let (id, allowed) = {
+        let mut d = c.d();
+        (d.score_studio.clone(), d.score.allow(now_ms()))
+    };
+    let Some(id) = id else {
+        return json!({ "ok": false, "error": "Open the scoring link again" });
+    };
+    if !allowed {
+        return json!({ "ok": false, "error": "Too fast. Wait a second." });
+    }
+    let r = match c.studios.load(&id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return json!({ "ok": false, "error": "Studio not found" }),
+        Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+    };
+    if s.connected() {
+        r.lock().scorers.insert(c.sid.clone());
+    }
+    match r.score(|m| change(m, &p)) {
+        Ok(()) => {
+            // saved before the phone is told it counted
+            r.persist().await;
+            json!({ "ok": true, "view": r.lock().scorer_view() })
+        }
+        Err(e) => json!({ "ok": false, "error": e.message, "stale": e.stale, "view": r.lock().scorer_view() }),
+    }
 }
 
 fn on_disconnect(c: &Conn, s: &SocketRef) {
+    let scoring = c.d().score_studio.clone();
+    if let Some(id) = scoring {
+        return c.leave_scoring(id);
+    }
     let Some(r) = c.room() else { return };
     {
         let mut g = r.lock();
@@ -399,18 +512,15 @@ fn on_disconnect(c: &Conn, s: &SocketRef) {
     if c.d().role.as_deref() == Some("host") {
         r.schedule_failover();
     }
-    let (studios, id) = (c.studios.clone(), r.id.clone());
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        studios.maybe_unload(&id).await;
-    });
+    c.unload_later(r.id.clone());
 }
 
 /// Register a host-only event: anyone else gets `{ok:false, error:'Host only'}`.
 macro_rules! host_on {
     ($s:expr, $c:expr, $name:literal, |$room:ident, $v:ident, $conn:ident, $sock:ident| $body:expr) => {{
         let conn = $c.clone();
-        $s.on($name, move |$sock: SocketRef, Data($v): Data<Value>, ack: AckSender| {
+        $s.on($name, move |$sock: SocketRef, TryData($v): TryData<Value>, ack: AckSender| {
+            let $v = $v.unwrap_or_default();
             let $conn = conn.clone();
             async move {
                 let Some($room) = $conn.host_room() else {
@@ -423,6 +533,8 @@ macro_rules! host_on {
     }};
 }
 
+// `TryData` so an event sent without a payload is still handled, and answered.
+//
 // Order-sensitive events (media chunks, WebRTC signals, chat) do their work in the handler call
 // and return a ready future: the library spawns the returned future as a separate task, so work
 // inside it could run out of order.
@@ -441,14 +553,26 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
             tts: RateLimiter::new(2.0, 6.0, now),
             last_caption: 0.0,
             stt_busy: false,
+            joining: false,
+            score_studio: None,
+            caption: RateLimiter::new(5.0, 10.0, now),
+            score: RateLimiter::new(5.0, 20.0, now),
+            alert_test: RateLimiter::new(0.1, 3.0, now),
         })),
     };
 
     {
         let conn = c.clone();
-        s.on("studio:join", move |sock: SocketRef, Data(req): Data<Value>, ack: AckSender| {
+        s.on("studio:join", move |sock: SocketRef, TryData(req): TryData<Value>, ack: AckSender| {
+            let req = req.unwrap_or_default();
             let conn = conn.clone();
-            async move { join(&conn, &sock, req, ack).await }
+            async move {
+                if !conn.start_joining() {
+                    return reply(ack, json!({ "ok": false, "error": "Already joined" }));
+                }
+                join(&conn, &sock, req, ack).await;
+                conn.d().joining = false;
+            }
         });
     }
     {
@@ -545,7 +669,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("studio:bubble", move |Data(body): Data<Value>, ack: AckSender| {
+        s.on("studio:bubble", move |TryData(body): TryData<Value>, ack: AckSender| {
+            let body = body.unwrap_or_default();
             let conn = conn.clone();
             async move {
                 let Some(r) = conn.room() else { return reply(ack, json!({ "ok": false })) };
@@ -658,7 +783,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("participant:update", move |Data(patch): Data<Value>| {
+        s.on("participant:update", move |TryData(patch): TryData<Value>| {
+            let patch = patch.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 let mut guard = r.lock();
@@ -689,7 +815,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("rtc:signal", move |Data(msg): Data<Value>| {
+        s.on("rtc:signal", move |TryData(msg): TryData<Value>| {
+            let msg = msg.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 let Some(to) = msg["to"].as_str().filter(|t| !t.is_empty()) else { return };
@@ -704,7 +831,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("chat:send", move |Data(body): Data<Value>| {
+        s.on("chat:send", move |TryData(body): TryData<Value>| {
+            let body = body.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 let Some(text) = body["text"].as_str().map(js::trim).filter(|t| !t.is_empty()) else {
@@ -738,7 +866,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("captions:text", move |Data(body): Data<Value>| {
+        s.on("captions:text", move |TryData(body): TryData<Value>| {
+            let body = body.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 if !js::truthy(&body["text"]) {
@@ -748,7 +877,7 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
                 let is_final = js::truthy(&body["final"]);
                 {
                     let mut d = conn.d();
-                    if !is_final && now - d.last_caption < 250.0 {
+                    if !d.caption.allow(now) || (!is_final && now - d.last_caption < 250.0) {
                         return;
                     }
                     d.last_caption = now;
@@ -807,7 +936,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("commentary:tts", move |Data(body): Data<Value>, ack: AckSender| {
+        s.on("commentary:tts", move |TryData(body): TryData<Value>, ack: AckSender| {
+            let body = body.unwrap_or_default();
             let conn = conn.clone();
             async move {
                 #[derive(serde::Serialize)]
@@ -841,7 +971,7 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("commentary:test", move |Data(_p): Data<Value>, ack: AckSender| {
+        s.on("commentary:test", move |TryData(_p): TryData<Value>, ack: AckSender| {
             let conn = conn.clone();
             async move {
                 let Some(r) = conn.host_room() else {
@@ -874,6 +1004,101 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
         });
     }
 
+    /* ---------------- scoring pad ---------------- */
+
+    {
+        let conn = c.clone();
+        s.on("score:join", move |sock: SocketRef, TryData(req): TryData<Value>, ack: AckSender| {
+            let req = req.unwrap_or_default();
+            let conn = conn.clone();
+            async move {
+                if !conn.start_joining() {
+                    return reply(ack, json!({ "ok": false, "error": "Already joined" }));
+                }
+                let answer = score_join(&conn, &sock, req).await;
+                conn.d().joining = false;
+                reply(ack, answer);
+            }
+        });
+    }
+    let scoring: [(&'static str, Scoring); 4] = [
+        ("score:setup", |m, p| m.create(&p["setup"], p["replace"] == Value::Bool(true))),
+        ("score:act", |m, p| m.act(&p["n"], &p["action"])),
+        ("score:undo", |m, p| m.undo(&p["n"])),
+        ("score:rename", |m, p| m.rename(&p["id"], &p["name"])),
+    ];
+    for (name, change) in scoring {
+        let conn = c.clone();
+        s.on(name, move |sock: SocketRef, TryData(p): TryData<Value>, ack: AckSender| {
+            let p = p.unwrap_or_default();
+            let conn = conn.clone();
+            async move { reply(ack, score_change(&conn, &sock, p, change).await) }
+        });
+    }
+
+    /* ---------------- viewers, clips, replay, alerts, sponsors ---------------- */
+
+    host_on!(s, c, "audience:save", |r, p, _c, _s| r.save_audience(&p).map(|()| json!({ "ok": true })));
+
+    host_on!(s, c, "audience:feature", |r, p, _c, _s| {
+        let id = (!p["id"].is_null()).then(|| js::to_string(&p["id"]));
+        r.feature(id.as_deref()).map(|()| json!({ "ok": true }))
+    });
+
+    host_on!(s, c, "poll:set", |r, p, _c, _s| r.set_poll(&p).map(|()| json!({ "ok": true })));
+
+    host_on!(s, c, "clips:take", |r, p, _c, _s| {
+        let clip = r.clips.take(clamp_num(p.get("seconds"), 5.0, 55.0, 20.0)).await;
+        clip.map(|clip| json!({ "ok": true, "clip": clip }))
+    });
+
+    host_on!(s, c, "clips:delete", |r, p, _c, _s| {
+        r.clips.remove(p["id"].as_str().unwrap_or("")).await.map(|()| json!({ "ok": true }))
+    });
+
+    host_on!(s, c, "replay:arm", |r, p, _c, _s| {
+        r.arm_replay(p["armed"] == Value::Bool(true), &p["source"]);
+        Ok(json!({ "ok": true }))
+    });
+
+    host_on!(s, c, "replay:play", |r, p, _c, _s| {
+        r.play_replay(clamp_num(p.get("seconds"), 3.0, 15.0, 8.0), clamp_num(p.get("speed"), 0.25, 1.0, 0.5))
+            .map(|()| json!({ "ok": true }))
+    });
+
+    host_on!(s, c, "replay:stop", |r, _p, _c, _s| {
+        r.stop_replay();
+        Ok(json!({ "ok": true }))
+    });
+
+    host_on!(s, c, "alerts:get", |r, _p, _c, _s| {
+        let settings = r.lock().alerts.settings();
+        Ok(json!({ "ok": true, "settings": settings }))
+    });
+
+    host_on!(s, c, "alerts:save", |r, p, _c, _s| {
+        let saved = r.lock().alerts.save(&p, &r.svc.crypto);
+        if saved.is_ok() {
+            r.persist().await;
+        }
+        saved.map(|settings| json!({ "ok": true, "settings": settings }))
+    });
+
+    host_on!(s, c, "alerts:test", |r, _p, conn, _s| {
+        let allowed = conn.d().alert_test.allow(now_ms());
+        if allowed {
+            let results = r.send_alert("✅ Test alert from CricStudio.").await;
+            Ok(json!({ "ok": true, "results": results }))
+        } else {
+            Err("Wait a few seconds before testing again".to_string())
+        }
+    });
+
+    host_on!(s, c, "sponsors:report", |r, _p, _c, _s| {
+        let days = r.lock().sponsors.report();
+        Ok(json!({ "ok": true, "days": days }))
+    });
+
     /* ---------------- going live ---------------- */
 
     host_on!(s, c, "stream:start", |r, opts, _c, _s| {
@@ -891,7 +1116,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("ingest:reset", move |Data(info): Data<Value>| {
+        s.on("ingest:reset", move |TryData(info): TryData<Value>| {
+            let info = info.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 if conn.is_producer(&r) {
@@ -923,7 +1149,8 @@ pub fn on_connect(s: SocketRef, studios: Arc<Studios>) {
 
     {
         let conn = c.clone();
-        s.on("producer:heartbeat", move |Data(h): Data<Value>| {
+        s.on("producer:heartbeat", move |TryData(h): TryData<Value>| {
+            let h = h.unwrap_or_default();
             (|| {
                 let Some(r) = conn.room() else { return };
                 if conn.d().producer

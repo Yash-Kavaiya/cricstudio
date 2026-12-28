@@ -1,6 +1,8 @@
 // Two Rust servers sharing one database and one bus: routing, failover and a bus outage.
 // Usage (repo root): node rust/golden/cluster.mjs <server binary> <DATABASE_URL> [REDIS_URL]
 // Without REDIS_URL a stand-in bus is used, and the outage steps run as well.
+// DATABASE_URL can be `redis`: the servers then keep their data in Redis too. The outage steps are
+// skipped, because the database would be down as well.
 import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,7 +36,7 @@ const start = async (port) => {
     PORT: String(port),
     HOST: '127.0.0.1',
     NODE_URL: `http://127.0.0.1:${port}`,
-    DATABASE_URL,
+    DATABASE_URL: DATABASE_URL === 'redis' ? '' : DATABASE_URL,
     REDIS_URL: realRedis ?? `redis://127.0.0.1:${REDIS_PORT}`,
     STREAM_KEY_SECRET: 'cluster-test',
     DEMO_BALL_MS: '3600000',
@@ -81,6 +83,29 @@ try {
   check('a change on A reaches the guest on B', (await until(() => guest.state.name === 'Renamed', 3000)) !== null);
   const stt = await fetch(`${b.base}/api/studios/${st.id}/stt`, { method: 'PUT', headers: { ...json, 'x-host-token': st.hostToken }, body: JSON.stringify({ language: 'en-GB' }) });
   check('a studio request to B is answered', stt.ok, stt.status);
+
+  const phone = io(b.base, { transports: ['websocket'], forceNew: true, reconnection: false, query: { studio: st.id } });
+  const tap = (ev, p) => phone.timeout(6000).emitWithAck(ev, p);
+  const pad = await tap('score:join', { studioId: st.id, token: st.scorerToken.split('.')[1] });
+  const made = await tap('score:setup', { setup: { overs: 1, side: 3, teams: [{ name: 'Lions' }, { name: 'Tigers' }] } });
+  check('a scoring phone on B works', pad.ok && made.ok, pad.error ?? made.error ?? '');
+  check('its match reaches the host on A', (await until(() => host.state.manualMatch, 3000)) !== null, host.state.manualMatch);
+  phone.close();
+
+  // a second studio: removing someone through B must lock the open room on A
+  const post = async (base, path, session, body, method = 'POST') => (await fetch(base + path, { method, headers: { ...json, 'x-session': session ?? '' }, body: JSON.stringify(body ?? {}) })).json();
+  const [owner, helper] = await Promise.all(['owner', 'helper'].map((n) => post(a.base, '/api/account/register', null, { email: `${n}-${Date.now()}@example.com`, password: 'longenough' })));
+  const club = await post(a.base, '/api/studios', null, { name: 'Club' });
+  await post(a.base, '/api/account/studios', owner.session, { id: club.id, hostToken: club.hostToken, programToken: club.programToken });
+  const { token } = await post(b.base, `/api/studios/${club.id}/team/invite`, owner.session);
+  const joined = await post(b.base, `/api/studios/${club.id}/team/join`, helper.session, { token });
+  check('a team invitation made on one server works', joined.studio?.role === 'producer', joined.error ?? '');
+  const clubHost = await enter(a.base, club.id, club.hostToken, 'host', 'Club host');
+  const removed = await post(b.base, `/api/studios/${club.id}/team/${helper.user.id}`, owner.session, undefined, 'DELETE');
+  check('removing them through B disconnects the room on A', (await until(() => !clubHost.connected, 3000)) !== null);
+  const oldKey = await enter(b.base, club.id, club.hostToken, 'host', 'Old').then(() => 'let in', (e) => e.message);
+  const newKey = await enter(b.base, club.id, removed.studio.hostToken, 'host', 'New').then((x) => (x.close(), 'let in'), (e) => e.message);
+  check('the old link is dead and the new one works', oldKey !== 'let in' && newKey === 'let in', `${oldKey} / ${newKey}`);
   await sleep(2500); // let the settings save
 
   let dropped = false;
@@ -91,13 +116,14 @@ try {
   const took = await until(async () => (host2 = await enter(b.base, st.id, st.hostToken, 'host', 'Host 2')));
   check('B takes the studio over after A is killed', took !== null, `${took} ms`);
   check('settings survived the crash', host2?.state.name === 'Renamed', host2?.state.name);
+  check('the hand-scored match survived the crash', !!host2?.state.manualMatch, host2?.state.manualMatch);
 
   a = await start(18811);
   guest = await enter(a.base, st.id, guestToken, 'guest', 'Guest 2');
   await until(() => names(host2) === 'Guest 2,Host 2', 3000);
   check('restarted A routes to B', names(host2) === 'Guest 2,Host 2', names(host2));
 
-  if (bus) {
+  if (bus && DATABASE_URL !== 'redis') {
     await bus.stop();
     await sleep(6000); // past a lease renewal
     const t = Date.now();

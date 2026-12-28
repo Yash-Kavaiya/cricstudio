@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::audience::{AudienceStatus, PollState};
 use crate::catalog;
 use crate::store::StudioRecord;
 
@@ -121,6 +122,16 @@ pub struct StudioState {
     pub ai_status: Option<Value>,
     pub transition: String,
     pub want_live: bool,
+    /// name of the match scored by hand in this studio
+    pub manual_match: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<PollState>,
+    /// the viewer comment on screen; undefined until the first one, then a comment or null
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub featured: Option<Value>,
+    pub replay: Value,
+    pub audience: AudienceStatus,
+    pub auto_clips: bool,
 }
 
 impl StudioState {
@@ -144,7 +155,7 @@ impl StudioState {
     }
 }
 
-pub const PERSISTED: [&str; 13] = [
+pub const PERSISTED: [&str; 15] = [
     "scene",
     "baseScene",
     "automation",
@@ -158,6 +169,8 @@ pub const PERSISTED: [&str; 13] = [
     "autopilot",
     "wantLive",
     "stt",
+    "poll",
+    "autoClips",
 ];
 
 /// `{...a, ...b}` on two JSON objects.
@@ -231,11 +244,18 @@ pub fn default_state(rec: &StudioRecord, tts_voice: &str) -> StudioState {
         ai_status: None,
         transition: "fadeZoom".into(),
         want_live: false,
+        manual_match: None,
+        poll: None,
+        featured: None,
+        replay: json!({ "armed": false, "source": null, "playing": null }),
+        audience: AudienceStatus::default(),
+        auto_clips: true,
     }
 }
 
-/// Default state overlaid with a studio's saved settings; also returns its encrypted STT keys.
-pub fn restore_state(rec: &StudioRecord, tts_voice: &str) -> (StudioState, Map<String, Value>) {
+/// Default state overlaid with a studio's saved settings; also returns its encrypted STT keys and
+/// the settings themselves, which hold more that is never broadcast.
+pub fn restore_state(rec: &StudioRecord, tts_voice: &str) -> (StudioState, Map<String, Value>, Value) {
     let base = default_state(rec, tts_voice);
     let saved: Value = serde_json::from_str(if rec.settings.is_empty() { "{}" } else { &rec.settings }).unwrap_or_else(|_| json!({}));
     let mut merged = match serde_json::to_value(&base) {
@@ -275,5 +295,5 @@ pub fn restore_state(rec: &StudioRecord, tts_voice: &str) -> (StudioState, Map<S
     if st.scene != st.base_scene {
         st.scene = st.base_scene.clone();
     }
-    (st, keys)
+    (st, keys, saved)
 }

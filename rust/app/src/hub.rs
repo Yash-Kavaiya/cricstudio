@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use cricstudio_engine::js::now_ms;
 use cricstudio_engine::{CricketEvent, DEMO_KEY, DemoReplay, EventDetector, MatchDetail, MatchListItem, build_match_detail, normalize_scorepanel};
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -102,6 +103,19 @@ impl Drop for Subscription {
     }
 }
 
+async fn preview_detail(client: EspnClient, http: reqwest::Client, key: String) -> Result<Arc<MatchDetail>, String> {
+    let (league, event) = parse_match_key(&key);
+    let mut store = BallStore::new(client.clone(), &league, &event, 6);
+    let (summary, balls) = tokio::join!(client.summary(&league, &event), store.sync());
+    let summary = summary.map_err(|e| e.to_string())?;
+    let mut d = build_match_detail(&league, &event, &summary, &balls.unwrap_or_default(), now_ms());
+    strip_detail_logos(&http, &mut d).await;
+    Ok(Arc::new(d))
+}
+
+type DetailFetch = Shared<BoxFuture<'static, Result<Arc<MatchDetail>, String>>>;
+const DETAIL_TTL_MS: f64 = 10_000.0;
+
 pub struct MatchHub {
     cfg: Arc<Config>,
     bus: Bus,
@@ -112,6 +126,7 @@ pub struct MatchHub {
     refreshing: AtomicBool,
     refresh_gate: tokio::sync::Mutex<()>,
     demo_preview: Mutex<DemoReplay>,
+    details: Mutex<HashMap<String, (f64, DetailFetch)>>,
     next_id: AtomicU64,
     me: Weak<MatchHub>,
 }
@@ -130,6 +145,7 @@ impl MatchHub {
             refreshing: AtomicBool::new(false),
             refresh_gate: tokio::sync::Mutex::new(()),
             demo_preview: Mutex::new(DemoReplay::new(70)),
+            details: Mutex::default(),
             next_id: AtomicU64::new(1),
             me: me.clone(),
         }))
@@ -219,12 +235,26 @@ impl MatchHub {
             let d = self.demo_preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner).detail(now_ms());
             return Ok(Arc::new(d));
         }
-        let (league, event) = parse_match_key(key);
-        let mut store = BallStore::new(self.client.clone(), &league, &event, 6);
-        let (summary, balls) = tokio::join!(self.client.summary(&league, &event), store.sync());
-        let mut d = build_match_detail(&league, &event, &summary?, &balls.unwrap_or_default(), now_ms());
-        strip_detail_logos(&self.http, &mut d).await;
-        Ok(Arc::new(d))
+        // anyone can call this, so a burst of visitors becomes one request to the score provider
+        let fetch = {
+            let mut cache = self.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = now_ms();
+            cache.retain(|_, (at, _)| now - *at < DETAIL_TTL_MS);
+            if cache.len() >= 100 {
+                cache.clear();
+            }
+            let (client, http, k) = (self.client.clone(), self.http.clone(), key.to_string());
+            let fresh = || (now, preview_detail(client, http, k).boxed().shared());
+            cache.entry(key.to_string()).or_insert_with(fresh).1.clone()
+        };
+        let result = fetch.clone().await;
+        if result.is_err() {
+            let mut cache = self.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.get(key).is_some_and(|(_, f)| f.ptr_eq(&fetch)) {
+                cache.remove(key);
+            }
+        }
+        result.map_err(anyhow::Error::msg)
     }
 
     pub fn subscribe(&self, key: &str, tx: UnboundedSender<MatchUpdate>) -> Subscription {

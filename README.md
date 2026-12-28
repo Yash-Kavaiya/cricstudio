@@ -245,7 +245,7 @@ There is one poller per match no matter how many studios watch it.
   - Live studio state is in memory, so everyone in a studio must reach the same node. The web app sends `?studio=<id>` on its WebSocket, and `deploy/nginx.conf` hashes on it. Cookie or IP stickiness is not enough: it would split a host and guests across nodes.
   - Set `TRUST_PROXY` to the proxy's IP/CIDR, or all visitors share one rate limit.
   - Point health checks at `/api/ready`: it returns 503 when the database is unreachable or the node is shutting down. `/api/health` only says the process is up.
-- **Rust server.** [rust/](rust/README.md) runs the studio as one native binary, with failover between servers. It does not have local match scoring, clips, viewer chat, accounts and teams, phone alerts or sponsor reports yet; use the Node server for those.
+- **Rust server.** [rust/](rust/README.md) runs the studio as one native binary, with failover between servers. It has the same features and settings, and opens the same `data/` folder or Postgres database.
 - **Postgres** (`DATABASE_URL`) for studios and encrypted stream keys. SQLite is the zero-config default.
 - **Encoders.** Each live studio is one FFmpeg process (~1 vCPU at 1080p30 `veryfast`). Scale nodes by concurrent live shows, or move compositing and encoding to LiveKit egress workers, which scale independently.
 - **TURN.** Set `TURN_URL` etc. for guests on strict NATs.

@@ -1,8 +1,12 @@
 //! CricStudio server: live cricket broadcast studio backend, in Rust.
 
+mod accounts;
+mod alerts;
+mod audience;
 mod automation;
 mod bus;
 mod catalog;
+mod clips;
 mod cluster;
 mod commentator;
 mod config;
@@ -11,11 +15,14 @@ mod espn;
 mod http;
 mod hub;
 mod livekit;
+mod net;
 mod pipeline;
 mod producer;
 mod room;
+mod scoring;
 mod socket;
 mod speech;
+mod sponsors;
 mod state;
 mod store;
 
@@ -26,6 +33,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::serve::ListenerExt;
+use serde_json::Value;
 use socketioxide::SocketIo;
 use socketioxide::extract::SocketRef;
 use tracing_subscriber::EnvFilter;
@@ -35,10 +43,29 @@ use crate::config::Config;
 use crate::room::{Outbox, Services, Studios};
 
 async fn resume_live(studios: &Studios, seen: &tokio::sync::Mutex<HashMap<String, String>>) {
+    if studios.svc.cfg.streaming_disabled && studios.svc.livekit.is_none() {
+        return;
+    }
     let ids = studios.svc.repo.list_live_studios().await.unwrap_or_default();
     for id in ids {
         if studios.svc.cluster.draining() {
             return;
+        }
+        let eligible = match studios.get(&id) {
+            Some(room) => {
+                let g = room.lock();
+                !g.is_live() && g.state.want_live && g.state.ap_bool("cloud")
+            }
+            // checked before loading: a loaded room polls and commentates
+            None => {
+                let rec = studios.svc.repo.get_studio(&id).await.ok().flatten();
+                let saved: Option<Value> = rec.and_then(|r| serde_json::from_str(&r.settings).ok());
+                saved.is_some_and(|s| s["autopilot"]["cloud"] == true)
+            }
+        };
+        // without cloud mode a human producer must come back and press Go live
+        if !eligible && studios.svc.livekit.is_none() {
+            continue;
         }
         // another server has this studio, and resumes it
         if matches!(studios.svc.cluster.claim(&id).await, Owner::Other(_)) {
@@ -48,19 +75,11 @@ async fn resume_live(studios: &Studios, seen: &tokio::sync::Mutex<HashMap<String
         if studios.svc.livekit.is_some() {
             continue; // the room looks up its LiveKit egress as it loads
         }
-        {
-            let g = room.lock();
-            if g.is_live() || !g.state.want_live || !g.state.ap_bool("cloud") {
-                continue; // a human producer must come back and press Go live
-            }
-        }
-        if studios.svc.cfg.streaming_disabled {
-            continue;
-        }
         let msg = match room.start_live("cloud").await {
             Ok(()) => "live (cloud producer)".to_string(),
             Err(e) => e,
         };
+        studios.maybe_unload(&id).await; // only does something if it could not go live
         let mut log = seen.lock().await;
         if log.get(&id) != Some(&msg) {
             tracing::info!("[resume] studio {id} → {msg}");
@@ -168,6 +187,25 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 resume_live(&studios, &seen).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    }
+
+    {
+        let studios = studios.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                studios.sweep().await;
+            }
+        });
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_hours(6));
+            loop {
+                t.tick().await;
+                clips::sweep(&cfg).await;
             }
         });
     }

@@ -219,6 +219,12 @@ impl AutomationEngine {
         self.queue.truncate(3);
     }
 
+    /// The ball was undone: take its graphics off and forget the ones still waiting.
+    pub fn drop_overlays(&mut self, st: &mut StudioState) {
+        self.queue.clear();
+        st.overlay = None;
+    }
+
     pub fn show_overlay(&mut self, st: &mut StudioState, id: &str, title: String, subtitle: Option<String>, sfx: Option<String>, ms: f64) {
         let now = now_ms();
         self.overlay_seq += 1;

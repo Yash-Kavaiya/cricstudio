@@ -25,6 +25,8 @@ docker compose --env-file .env -f deploy/docker-compose.rust.yml up -d --build -
 
 Each studio runs on one server at a time. The others pass its traffic along, so servers must be able to reach each other at `NODE_URL` (default: this machine's address and `PORT`).
 
+Highlight clips stay on the server that made them. Other servers fetch them from whichever server runs the studio now, so share `DATA_DIR/clips` as well if clips must stay reachable after a studio moves.
+
 | When this fails | What happens |
 |---|---|
 | A server crashes | Another one takes its studios over once the 15 s lease expires; browsers reconnect, and cloud streams resume |

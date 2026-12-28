@@ -302,6 +302,7 @@ pub fn normalize_ball(item: &Value) -> Ball {
             maidens: num(&bowler["maidens"]),
         }),
         dismissal_text: dismissed.then(|| strip_html(&str_of(&item["dismissal"]["text"]))),
+        out_batter: None,
         dismissal_type: dismissed.then(|| str_of(&item["dismissal"]["type"])),
         ts: num_or(&item["bbbTimestamp"], date_ms),
     }
@@ -462,7 +463,7 @@ pub fn build_over_summaries(balls: &[Ball], innings: f64) -> (Vec<OverSummary>, 
                 wicket: b.innings_wickets,
                 runs: b.innings_runs,
                 over: b.over,
-                batter: b.batsman.as_ref().map_or_else(String::new, |x| x.name.clone()),
+                batter: b.dismissed().unwrap_or_default().to_string(),
             });
         }
     }
